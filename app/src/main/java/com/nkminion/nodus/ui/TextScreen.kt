@@ -204,7 +204,8 @@ fun TextScreenContent(
 		}
 	}
 	val db = remember { NodusDatabase.getDBInstance(context) }
-	val messages by db.messageDao().getMessagesForPeer(peer.uuid).collectAsState(initial = emptyList())
+	val messagesFlow = remember(db, peer.uuid) { db.messageDao().getMessagesForPeer(peer.uuid) }
+	val messages by messagesFlow.collectAsState(initial = emptyList())
 	val livePeers by PeerRepository.peers.collectAsState()
 	val activePeer = livePeers.firstOrNull { it.uuid == peer.uuid } ?: peer.copy(hops = 5)
 	val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }

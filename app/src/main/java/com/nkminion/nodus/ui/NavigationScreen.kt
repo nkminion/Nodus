@@ -1,6 +1,7 @@
 package com.nkminion.nodus.ui
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +34,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults.topAppBarColors
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -111,9 +113,18 @@ fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
 {
 	val context = LocalContext.current
 	val db = remember { NodusDatabase.getDBInstance(context) }
-	val myUuid = remember {
-		context.getSharedPreferences("NodusPreferences", Context.MODE_PRIVATE)
-			.getString("NodusUUID", "") ?: ""
+	val prefs = remember { context.getSharedPreferences("NodusPreferences", Context.MODE_PRIVATE) }
+	var myUuid by remember { mutableStateOf(prefs.getString("NodusUUID", "") ?: "") }
+	DisposableEffect(prefs)
+	{
+		val listener = SharedPreferences.OnSharedPreferenceChangeListener { sharedPrefs, key ->
+			if (key == "NodusUUID")
+			{
+				myUuid = sharedPrefs.getString("NodusUUID", "") ?: ""
+			}
+		}
+		prefs.registerOnSharedPreferenceChangeListener(listener)
+		onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
 	}
 	val snackbarHostState = remember { SnackbarHostState() }
 	var selectedTab by remember { mutableIntStateOf(0) }
@@ -122,8 +133,10 @@ fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
 	val customRipple = RippleConfiguration(color = MaterialTheme.colorScheme.secondary)
 
 	val peers by PeerRepository.peers.collectAsState()
-	val savedNodes by db.nodeDao().getVerifiedNodes().collectAsState(initial = emptyList())
-	val messagedPeerIds by db.messageDao().getMessagedPeerIds(myUuid).collectAsState(initial = emptyList())
+	val savedNodesFlow = remember(db) { db.nodeDao().getVerifiedNodes() }
+	val messagedPeerIdsFlow = remember(db, myUuid) { db.messageDao().getMessagedPeerIds(myUuid) }
+	val savedNodes by savedNodesFlow.collectAsState(initial = emptyList())
+	val messagedPeerIds by messagedPeerIdsFlow.collectAsState(initial = emptyList())
 	val activeSas by PeerRepository.activeSasVerification.collectAsState()
 
 	LaunchedEffect(Unit) {
