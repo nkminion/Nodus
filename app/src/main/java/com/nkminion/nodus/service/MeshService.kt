@@ -1045,6 +1045,12 @@ class MeshService : Service()
 							if (isValid)
 							{
 								pendingMutualVerifications.remove(targetUuid)?.cancel()
+								val existingTarget = nodeDao.getNodeById(targetUuid)
+								if (existingTarget?.trustStatus == "VerifiedSAS")
+								{
+									Log.w("MeshService", "Ignoring MutualVerifyResponse for already SAS-verified $targetUuid")
+									return@launch
+								}
 								nodeDao.insertNode(
 									NodeEntity(
 										nodeId = targetUuid,
@@ -1054,22 +1060,24 @@ class MeshService : Service()
 										lastSeen = System.currentTimeMillis()
 									)
 								)
-							}
-							PeerRepository.addOrUpdatePeer(
-								Peer(
-									getPeerLabel(targetUuid),
-									targetUuid,
-									true,
-									2
+								verifiedNodes = verifiedNodes + targetUuid
+								PeerRepository.addOrUpdatePeer(
+									Peer(
+										getPeerLabel(targetUuid),
+										targetUuid,
+										true,
+										2
+									)
 								)
-							)
-							PeerRepository.setPeerVerified(targetUuid, true)
-							showMutualVerificationNotification(targetUuid, bridgeUuid)
-							Log.d(
-								"MeshService",
-								"Mutually verified $targetUuid via bridge $bridgeUuid"
-							)
-							initiateMultiHopKeyExchange(targetUuid)
+								PeerRepository.setPeerVerified(targetUuid, true)
+								showMutualVerificationNotification(targetUuid, bridgeUuid)
+								Log.d("MeshService","Mutually verified $targetUuid via bridge $bridgeUuid")
+								initiateMultiHopKeyExchange(targetUuid)
+							}
+							else
+							{
+								Log.w("MeshService", "Invalid MutualVerifyResponse signature for $targetUuid from $bridgeUuid")
+							}
 						}
 					}
 				}
