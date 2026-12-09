@@ -88,18 +88,24 @@ class MainActivity : ComponentActivity()
 			startMeshService()
 		}
 		enableEdgeToEdge()
+		val savedDisplayName = getSharedPreferences("NodusPreferences", MODE_PRIVATE)
+			.getString("NodusDisplayName", null)
+			?.takeIf { it.isNotBlank() }
 		setContent()
 		{
 			NodusTheme(dynamicColor = false)
 			{
 				AppRouter(
-					initialDisplayName = null,
+					initialDisplayName = if (pendingChatPeerUuid != null) savedDisplayName else null,
 					onSaveDisplayName = { name ->
 						getSharedPreferences("NodusPreferences", MODE_PRIVATE)
 							.edit { putString("NodusDisplayName", name) }
 					},
 					pendingChatPeerUuid = pendingChatPeerUuid,
-					onConsumedChatPeerUuid = { pendingChatPeerUuid = null }
+					onConsumedChatPeerUuid = {
+						pendingChatPeerUuid = null
+						intent?.removeExtra("NAVIGATE_TO_PEER")
+					}
 				)
 			}
 		}
