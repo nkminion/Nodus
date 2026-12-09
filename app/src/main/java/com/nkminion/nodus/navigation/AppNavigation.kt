@@ -18,6 +18,7 @@ import com.nkminion.nodus.database.NodusDatabase
 import com.nkminion.nodus.service.MeshService
 import com.nkminion.nodus.ui.NavigationScreenContent
 import com.nkminion.nodus.ui.TextScreenContent
+import java.util.UUID
 
 @Composable
 fun AppNavigation(
@@ -35,10 +36,15 @@ fun AppNavigation(
 	val navController = rememberNavController()
 
 	LaunchedEffect(pendingChatPeerUuid) {
-		if (!pendingChatPeerUuid.isNullOrBlank())
+		val targetUuid = pendingChatPeerUuid
+		if (!targetUuid.isNullOrBlank())
 		{
-			navController.navigate("TextScreen/$pendingChatPeerUuid") {
-				launchSingleTop = true
+			val isValidUuid = runCatching { UUID.fromString(targetUuid) }.isSuccess
+			if (isValidUuid)
+			{
+				navController.navigate("TextScreen/$targetUuid") {
+					launchSingleTop = true
+				}
 			}
 			onConsumedChatPeerUuid()
 		}
