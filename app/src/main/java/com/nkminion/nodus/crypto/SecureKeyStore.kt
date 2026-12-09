@@ -110,6 +110,7 @@ class SecureKeyStore(context: Context)
 			put("ns", state.sendCount)
 			put("nr", state.recvCount)
 			put("pn", state.prevChainLen)
+			put("needsDhRatchet", state.needsDhRatchet)
 			val skippedJson = JSONObject()
 			state.skippedKeys.forEach { (k, v) -> skippedJson.put(k, Base64.encodeToString(v, Base64.NO_WRAP)) }
 			put("skipped", skippedJson)
@@ -135,6 +136,7 @@ class SecureKeyStore(context: Context)
 			sendCount = json.getInt("ns"),
 			recvCount = json.getInt("nr"),
 			prevChainLen = json.getInt("pn"),
+			needsDhRatchet = json.optBoolean("needsDhRatchet", false),
 			skippedKeys = skippedMap
 		)
 	}

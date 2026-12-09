@@ -26,6 +26,7 @@ data class RatchetState(
 	val sendCount: Int = 0,
 	val recvCount: Int = 0,
 	val prevChainLen: Int = 0,
+	val needsDhRatchet: Boolean = false,
 	val skippedKeys: MutableMap<String, ByteArray> = mutableMapOf()
 ) {
 	override fun equals(other: Any?): Boolean {
@@ -37,6 +38,7 @@ data class RatchetState(
 		if (sendCount != other.sendCount) return false
 		if (recvCount != other.recvCount) return false
 		if (prevChainLen != other.prevChainLen) return false
+		if (needsDhRatchet != other.needsDhRatchet) return false
 		if (!dhsPrivate.contentEquals(other.dhsPrivate)) return false
 		if (!dhsPublic.contentEquals(other.dhsPublic)) return false
 		if (!dhrPublic.contentEquals(other.dhrPublic)) return false
@@ -53,6 +55,7 @@ data class RatchetState(
 		var result = sendCount
 		result = 31 * result + recvCount
 		result = 31 * result + prevChainLen
+		result = 31 * result + needsDhRatchet.hashCode()
 		result = 31 * result + dhsPrivate.contentHashCode()
 		result = 31 * result + dhsPublic.contentHashCode()
 		result = 31 * result + (dhrPublic?.contentHashCode() ?: 0)
@@ -219,14 +222,15 @@ object CryptoManager
 			dhrPublic = peerInitialEcdhPub,
 			rootKey = rk,
 			sendChainKey = if (isLexicographicallySmaller) chainSmallToLarge else chainLargeToSmall,
-			recvChainKey = if (isLexicographicallySmaller) chainLargeToSmall else chainSmallToLarge
+			recvChainKey = if (isLexicographicallySmaller) chainLargeToSmall else chainSmallToLarge,
+			needsDhRatchet = isLexicographicallySmaller
 		)
 	}
 
 	fun ratchetEncrypt(state: RatchetState, plaintext: String): Pair<RatchetState, ByteArray>
     {
 		var workingState = state
-		if (workingState.recvCount > 0 && workingState.dhrPublic != null)
+		if (workingState.needsDhRatchet && workingState.dhrPublic != null)
 		{
 			val newDhs = generateEcKeyPair()
 			val dhSend = deriveSharedSecret(newDhs.private, workingState.dhrPublic)
@@ -238,7 +242,7 @@ object CryptoManager
 				sendChainKey = cks,
 				prevChainLen = workingState.sendCount,
 				sendCount = 0,
-				recvCount = 0
+				needsDhRatchet = false
 			)
 		}
 
@@ -322,9 +326,8 @@ object CryptoManager
 			dhrPublic = peerNewDhPub,
 			rootKey = rk1,
 			recvChainKey = ckr,
-			prevChainLen = state.sendCount,
-			sendCount = 0,
-			recvCount = 0
+			recvCount = 0,
+			needsDhRatchet = true
 		)
 	}
 
