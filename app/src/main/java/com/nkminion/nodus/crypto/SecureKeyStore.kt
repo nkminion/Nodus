@@ -4,6 +4,8 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
@@ -147,7 +149,7 @@ class SecureKeyStore(context: Context)
 		val payload = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
 			Base64.encodeToString(encryptedBytes, Base64.NO_WRAP)
 
-		prefs.edit { putString(prefKey, payload) }
+		prefs.edit(commit = true) { putString(prefKey, payload) }
 	}
 
 	private fun loadAndDecrypt(prefKey: String): ByteArray?
@@ -156,12 +158,25 @@ class SecureKeyStore(context: Context)
 		val parts = payload.split(":")
 		if (parts.size != 2) return null
 
-		val iv = Base64.decode(parts[0], Base64.NO_WRAP)
-		val encryptedBytes = Base64.decode(parts[1], Base64.NO_WRAP)
+		return try
+		{
+			val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+			val encryptedBytes = Base64.decode(parts[1], Base64.NO_WRAP)
 
-		val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-		cipher.init(Cipher.DECRYPT_MODE, getMasterKey(), GCMParameterSpec(128, iv))
+			val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+			cipher.init(Cipher.DECRYPT_MODE, getMasterKey(), GCMParameterSpec(128, iv))
 
-		return cipher.doFinal(encryptedBytes)
+			cipher.doFinal(encryptedBytes)
+		}
+		catch (e: GeneralSecurityException)
+		{
+			Log.e("SecureKeyStore", "Failed to decrypt $prefKey: ${e.message}")
+			null
+		}
+		catch (e: IllegalArgumentException)
+		{
+			Log.e("SecureKeyStore", "Corrupted payload for $prefKey: ${e.message}")
+			null
+		}
 	}
 }
