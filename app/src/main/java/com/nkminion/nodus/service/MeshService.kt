@@ -98,6 +98,7 @@ class MeshService : Service()
 	private val peerLastSeen = ConcurrentHashMap<String, Long>()
 	private val localKeyPairs = ConcurrentHashMap<String, KeyPair>()
 	private val multiHopLocalKeyPairs = ConcurrentHashMap<String, KeyPair>()
+	private val lastMultiHopTimestamp = ConcurrentHashMap<String, Long>()
 	private val activeSessionKeys = ConcurrentHashMap<String, ByteArray>()
 	private val peerEcdhPublicKeys = ConcurrentHashMap<String, ByteArray>()
 	private val pendingMutualVerifications = ConcurrentHashMap<String, Job>()
@@ -882,7 +883,6 @@ class MeshService : Service()
 
 	private fun initialiseRatchetIfNeeded(peerUuid: String, endpointId: String)
 	{
-		if (secureKeyStore.getRatchetState(peerUuid) != null) return
 		val sessionKey = activeSessionKeys[peerUuid] ?: return
 		val myKeyPair = localKeyPairs[endpointId] ?: return
 		val peerEcdhPub = peerEcdhPublicKeys[peerUuid] ?: return
@@ -896,24 +896,30 @@ class MeshService : Service()
 		secureKeyStore.storeRatchetState(peerUuid, state)
 	}
 
-	private fun initiateMultiHopKeyExchange(targetUuid: String, isReply: Boolean = false)
+	private fun initiateMultiHopKeyExchange(targetUuid: String, isReply: Boolean = false, forceReset: Boolean = false)
 	{
-		if (secureKeyStore.getRatchetState(targetUuid) != null) return
-		val keyPair = multiHopLocalKeyPairs.computeIfAbsent(targetUuid)
+		if (!forceReset && secureKeyStore.getRatchetState(targetUuid) != null) return
+		val keyPair = if (forceReset && !isReply)
 		{
-			CryptoManager.generateEcKeyPair()
+			CryptoManager.generateEcKeyPair().also { multiHopLocalKeyPairs[targetUuid] = it }
+		}
+		else
+		{
+			multiHopLocalKeyPairs.computeIfAbsent(targetUuid) { CryptoManager.generateEcKeyPair() }
 		}
 		val ephPubBytes = keyPair.public.encoded
-		val header = "$myUUID:$targetUuid:".toByteArray(Charsets.UTF_8)
+		val timestamp = System.currentTimeMillis()
+		val header = "$myUUID:$targetUuid:$timestamp:".toByteArray(Charsets.UTF_8)
 		val signature = secureKeyStore.signData(header + ephPubBytes)
 
 		val senderBytes = myUUID.toByteArray(Charsets.UTF_8)
 		val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
 		val buf = ByteBuffer.allocate(
-			1 + 1 + 2 + senderBytes.size + 2 + targetBytes.size + 2 + ephPubBytes.size + signature.size
+			1 + 1 + 8 + 2 + senderBytes.size + 2 + targetBytes.size + 2 + ephPubBytes.size + signature.size
 		)
 		buf.put(PayloadType.MultiHopKeyExchange.code)
 		buf.put(if (isReply) 1.toByte() else 0.toByte())
+		buf.putLong(timestamp)
 		buf.putShort(senderBytes.size.toShort())
 		buf.put(senderBytes)
 		buf.putShort(targetBytes.size.toShort())
@@ -1261,10 +1267,11 @@ class MeshService : Service()
 			}
 
 			PayloadType.MultiHopKeyExchange -> {
-				if (innerBody.size < 7) return
+				if (innerBody.size < 15) return
 
 				val buf = ByteBuffer.wrap(innerBody)
 				val isReply = buf.get() == 1.toByte()
+				val timestamp = buf.long
 				val senderLen = buf.short.toInt() and 0xFFFF
 				if (buf.remaining() < senderLen + 2) return
 
@@ -1287,7 +1294,7 @@ class MeshService : Service()
 					senderNode?.trustStatus == "VerifiedSAS"
 					if (!isTrusted || senderNode.publicKey == null) return@launch
 					val senderPubKeyBytes = Base64.decode(senderNode.publicKey, Base64.NO_WRAP)
-					val signedData = "$senderUuid:$myUUID:".toByteArray(Charsets.UTF_8) + peerEphPub
+					val signedData = "$senderUuid:$myUUID:$timestamp:".toByteArray(Charsets.UTF_8) + peerEphPub
 					val isValid = CryptoManager.verifySignature(
 						publicKeyBytes = senderPubKeyBytes,
 						data = signedData,
@@ -1299,41 +1306,46 @@ class MeshService : Service()
 						return@launch
 					}
 
-					val myKeyPair = if (isReply)
-					{
-						multiHopLocalKeyPairs[senderUuid] ?: return@launch
-					}
-					else
-					{
-						multiHopLocalKeyPairs.computeIfAbsent(senderUuid) { CryptoManager.generateEcKeyPair() }
-					}
-					if (!isReply)
-					{
-						initiateMultiHopKeyExchange(senderUuid, isReply = true)
-					}
-
 					ratchetLockFor(senderUuid).withLock {
-						if (secureKeyStore.getRatchetState(senderUuid) == null)
+						val prevTs = lastMultiHopTimestamp[senderUuid] ?: 0L
+						if (timestamp <= prevTs)
 						{
-							val sharedSecret = try
-							{
-								CryptoManager.deriveSharedSecret(myKeyPair.private, peerEphPub)
-							}
-							catch (e: Exception)
-							{
-								Log.w("MeshService", "Invalid MultiHopKeyExchange key from $senderUuid: ${e.message}")
-								return@withLock
-							}
-							val state = CryptoManager.initRatchetSymmetric(
-								sharedSecret = sharedSecret,
-								myInitialEcdhKeyPair = myKeyPair,
-								peerInitialEcdhPub = peerEphPub,
-								isLexicographicallySmaller = myUUID < senderUuid
-							)
-							secureKeyStore.storeRatchetState(senderUuid, state)
-							multiHopLocalKeyPairs.remove(senderUuid)
-							Log.d("MeshService", "Initialized multi-hop ratchet state with $senderUuid")
+							Log.w("MeshService", "Replayed or stale MultiHopKeyExchange from $senderUuid")
+							return@withLock
 						}
+						lastMultiHopTimestamp[senderUuid] = timestamp
+
+						val myKeyPair = if (isReply)
+						{
+							multiHopLocalKeyPairs[senderUuid] ?: return@withLock
+						}
+						else
+						{
+							CryptoManager.generateEcKeyPair().also { multiHopLocalKeyPairs[senderUuid] = it }
+						}
+						if (!isReply)
+						{
+							initiateMultiHopKeyExchange(senderUuid, isReply = true, forceReset = true)
+						}
+
+						val sharedSecret = try
+						{
+							CryptoManager.deriveSharedSecret(myKeyPair.private, peerEphPub)
+						}
+						catch (e: Exception)
+						{
+							Log.w("MeshService", "Invalid MultiHopKeyExchange key from $senderUuid: ${e.message}")
+							return@withLock
+						}
+						val state = CryptoManager.initRatchetSymmetric(
+							sharedSecret = sharedSecret,
+							myInitialEcdhKeyPair = myKeyPair,
+							peerInitialEcdhPub = peerEphPub,
+							isLexicographicallySmaller = myUUID < senderUuid
+						)
+						secureKeyStore.storeRatchetState(senderUuid, state)
+						multiHopLocalKeyPairs.remove(senderUuid)
+						Log.d("MeshService", "Initialized multi-hop ratchet state with $senderUuid")
 					}
 				}
 			}
