@@ -24,6 +24,25 @@ import com.nkminion.nodus.ui.theme.NodusTheme
 class MainActivity : ComponentActivity()
 {
 	private var pendingChatPeerUuid by mutableStateOf<String?>(null)
+	private fun hasRequiredMeshPermissions(): Boolean
+	{
+		val required = mutableListOf(
+			android.Manifest.permission.BLUETOOTH_ADVERTISE,
+			android.Manifest.permission.BLUETOOTH_CONNECT,
+			android.Manifest.permission.BLUETOOTH_SCAN
+		)
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+		{
+			required.add(android.Manifest.permission.NEARBY_WIFI_DEVICES)
+		}
+		else
+		{
+					required.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+		}
+		return required.all {
+			ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+		}
+	}
 	private fun startMeshService()
 	{
 		val serviceIntent = Intent(this, MeshService::class.java)
@@ -31,10 +50,8 @@ class MainActivity : ComponentActivity()
 	}
 	private val requestPermissionsLauncher = registerForActivityResult(
 		ActivityResultContracts.RequestMultiplePermissions()
-	) { permissions ->
-		//permissions = Map<String,Boolean> btw
-		val allGranted = permissions.values.all { it }
-		if (allGranted)
+	) {
+		if (hasRequiredMeshPermissions())
 		{
 			startMeshService()
 		}
@@ -83,7 +100,7 @@ class MainActivity : ComponentActivity()
 		{
 			requestPermissionsLauncher.launch(missingPermissions.toTypedArray())
 		}
-		else
+		if (hasRequiredMeshPermissions())
 		{
 			startMeshService()
 		}
@@ -108,6 +125,15 @@ class MainActivity : ComponentActivity()
 					}
 				)
 			}
+		}
+	}
+
+	override fun onResume()
+	{
+		super.onResume()
+		if (MeshService.instance == null && hasRequiredMeshPermissions())
+		{
+			startMeshService()
 		}
 	}
 

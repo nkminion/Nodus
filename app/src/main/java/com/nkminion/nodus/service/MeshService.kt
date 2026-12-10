@@ -150,7 +150,13 @@ class MeshService : Service()
 
 	@Volatile
 	var currentSessionDisplayName: String = "Node"
-
+	private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+		if (key == "NodusDisplayName")
+		{
+			currentSessionDisplayName = prefs.getString("NodusDisplayName", null)
+				?.takeIf { it.isNotBlank() } ?: "Node"
+		}
+	}
 	private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback()
 	{
 		override fun onEndpointFound(endpointId:String, info: DiscoveredEndpointInfo)
@@ -594,6 +600,7 @@ class MeshService : Service()
 
 		// Shared Preferences
 		sharedPreferences = getSharedPreferences("NodusPreferences", MODE_PRIVATE)
+		sharedPreferences.registerOnSharedPreferenceChangeListener(prefsListener)
 
 		// Fetch UUID
 		myUUID = getOrCreateUUID()
@@ -627,6 +634,10 @@ class MeshService : Service()
 
 	override fun onDestroy() {
 		super.onDestroy()
+		if (::sharedPreferences.isInitialized)
+		{
+			sharedPreferences.unregisterOnSharedPreferenceChangeListener(prefsListener)
+		}
 		beaconJob?.cancel()
 		isMeshStarted = false
 		serviceScope.cancel()
