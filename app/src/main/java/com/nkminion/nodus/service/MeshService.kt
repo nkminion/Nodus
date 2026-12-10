@@ -85,7 +85,9 @@ class MeshService : Service()
 	private lateinit var messageDao: MessageDao
 	private lateinit var secureKeyStore: SecureKeyStore
 	private val serviceID = "com.nkminion.nodus.MeshService"
-	private val endpointToUUIDMap = ConcurrentHashMap<String,String>()
+	private val discoveredEndpoints = ConcurrentHashMap<String, String>()
+	private val initiatingEndpoints = ConcurrentHashMap<String, String>()
+	private val connectedEndpoints = ConcurrentHashMap<String, String>()
 	private val pendingConnections = ConcurrentHashMap.newKeySet<String>()
 	private val peerLastSeen = ConcurrentHashMap<String, Long>()
 	private val localKeyPairs = ConcurrentHashMap<String, KeyPair>()
@@ -131,7 +133,7 @@ class MeshService : Service()
 		override fun onEndpointFound(endpointId:String, info: DiscoveredEndpointInfo)
 		{
 			val peerUUID = info.endpointName
-			endpointToUUIDMap[endpointId] = peerUUID
+			discoveredEndpoints[endpointId] = peerUUID
 
 			serviceScope.launch {
 				val savedNode = nodeDao.getNodeById(peerUUID)
@@ -173,9 +175,12 @@ class MeshService : Service()
 		{
 			Log.d("MeshService", "Endpoint lost: $endpointId")
 			pendingConnections.remove(endpointId)
-			endpointToUUIDMap.remove(endpointId)?.let { uuid ->
-				peerLastSeen.remove(uuid)
-				PeerRepository.removePeerByUUID(uuid)
+			discoveredEndpoints.remove(endpointId)?.let { uuid ->
+				if (!connectedEndpoints.containsKey(endpointId))
+				{
+					peerLastSeen.remove(uuid)
+					PeerRepository.removePeerByUUID(uuid)
+				}
 			}
 		}
 	}
@@ -185,13 +190,14 @@ class MeshService : Service()
 		override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
 			val remoteUuid = info.endpointName
 			val isValidUuid = runCatching { UUID.fromString(remoteUuid) }.isSuccess
-			val hasDuplicateEndpoint = endpointToUUIDMap.any { (ep, uuid) -> ep != endpointId && uuid == remoteUuid }
+			val hasDuplicateEndpoint = connectedEndpoints.any { (ep, uuid) -> ep != endpointId && uuid == remoteUuid }
 			if (!isValidUuid || remoteUuid == myUUID || hasDuplicateEndpoint)
 			{
 				Log.w("MeshService", "Rejected invalid or duplicate connection from $remoteUuid ($endpointId)")
 				connectionsClient.rejectConnection(endpointId)
 				return
 			}
+			initiatingEndpoints[endpointId] = remoteUuid
 			Log.d("MeshService", "Connection initiated from: $remoteUuid")
 			connectionsClient.acceptConnection(endpointId, payloadCallback)
 		}
@@ -199,13 +205,15 @@ class MeshService : Service()
 		override fun onConnectionResult(endpointId: String, result: ConnectionResolution)
 		{
 			pendingConnections.remove(endpointId)
-			if (result.status.isSuccess)
+			val remoteUuid = initiatingEndpoints.remove(endpointId) ?: discoveredEndpoints[endpointId]
+			if (result.status.isSuccess && remoteUuid != null)
 			{
+				connectedEndpoints[endpointId] = remoteUuid
 				Log.d("MeshService", "Connected successfully to: $endpointId")
 			}
 			else
 			{
-				endpointToUUIDMap.remove(endpointId)
+				connectedEndpoints.remove(endpointId)
 				Log.e("MeshService", "Connection failed with status: ${result.status.statusCode}")
 			}
 		}
@@ -214,10 +222,13 @@ class MeshService : Service()
 		{
 			Log.d("MeshService", "Disconnected from: $endpointId")
 			pendingConnections.remove(endpointId)
+			initiatingEndpoints.remove(endpointId)
 			localKeyPairs.remove(endpointId)
 			sentIdentities.remove(endpointId)
 			lastInboundFloodTime.remove(endpointId)
-			endpointToUUIDMap.remove(endpointId)?.let { uuid ->
+			val uuid = connectedEndpoints.remove(endpointId) ?: discoveredEndpoints.remove(endpointId)
+			discoveredEndpoints.remove(endpointId)
+			uuid?.let { uuid ->
 				peerLastSeen.remove(uuid)
 				activeSessionKeys.remove(uuid)
 				peerEcdhPublicKeys.remove(uuid)
@@ -251,7 +262,7 @@ class MeshService : Service()
 					val isReply = body[0] == 1.toByte()
 					val peerPubBytes = body.copyOfRange(1, body.size)
 
-					val peerUUID = endpointToUUIDMap[endpointId] ?: return
+					val peerUUID = connectedEndpoints[endpointId] ?: return
 					confirmedSasPeers.remove(peerUUID)
 					sentIdentities.remove(endpointId)
 
@@ -291,7 +302,7 @@ class MeshService : Service()
 					Log.d("MeshService", "Received ACK from $endpointId")
 				}
 				PayloadType.IdentityAnnounce -> {
-					val peerUUID = endpointToUUIDMap[endpointId] ?: return
+					val peerUUID = connectedEndpoints[endpointId] ?: return
 					if (body.size < 2) return
 
 					val buffer = ByteBuffer.wrap(body)
@@ -546,7 +557,7 @@ class MeshService : Service()
 
 	fun startKeyExchange(endpointId: String)
 	{
-		endpointToUUIDMap[endpointId]?.let { confirmedSasPeers.remove(it) }
+		connectedEndpoints[endpointId]?.let { confirmedSasPeers.remove(it) }
 		sentIdentities.remove(endpointId)
 		val keyPair = CryptoManager.generateEcKeyPair()
 		localKeyPairs[endpointId] = keyPair
@@ -562,7 +573,7 @@ class MeshService : Service()
 			confirmedSasPeers.add(peerUuid)
 			secureKeyStore.storeSessionKey(peerUuid, sessionKey)
 
-			val endpointId = endpointToUUIDMap.entries.firstOrNull { it.value == peerUuid }?.key
+			val endpointId = connectedEndpoints.entries.firstOrNull { it.value == peerUuid }?.key
 			if (endpointId != null) {
 				if (!hasSentIdentityTo(endpointId)) {
 					connectionsClient.sendPayload(
@@ -603,7 +614,7 @@ class MeshService : Service()
 		peerEcdhPublicKeys.remove(peerUuid)
 		confirmedSasPeers.remove(peerUuid)
 		pendingPeerIdentities.remove(peerUuid)
-		endpointToUUIDMap.entries.firstOrNull { it.value == peerUuid }?.key?.let { epId ->
+		connectedEndpoints.entries.firstOrNull { it.value == peerUuid }?.key?.let { epId ->
 			localKeyPairs.remove(epId)
 			sentIdentities.remove(epId)
 		}
@@ -619,7 +630,7 @@ class MeshService : Service()
 		val timeoutJob = serviceScope.launch {
 			delay(4000L.milliseconds)
 			pendingMutualVerifications.remove(targetUuid)
-			val endpointId = endpointToUUIDMap.entries.firstOrNull { it.value == targetUuid }?.key
+			val endpointId = connectedEndpoints.entries.firstOrNull { it.value == targetUuid }?.key
 			if (endpointId != null)
 			{
 				val existingNode = nodeDao.getNodeById(targetUuid)
@@ -776,7 +787,7 @@ class MeshService : Service()
 			{
 				delay(BEACON_INTERVAL_MS.milliseconds)
 				val now = System.currentTimeMillis()
-				val directUuids = endpointToUUIDMap.values.toSet()
+				val directUuids = connectedEndpoints.values.toSet()
 				peerLastSeen.entries.removeIf { (uuid, lastSeen) ->
 					val isStale = uuid !in directUuids && (now - lastSeen) > STALE_PEER_TIMEOUT_MS
 					if (isStale)
@@ -785,7 +796,7 @@ class MeshService : Service()
 					}
 					isStale
 				}
-				val hasVerifiedNeighbor = endpointToUUIDMap.values.any { it in verifiedNodes }
+				val hasVerifiedNeighbor = connectedEndpoints.values.any { it in verifiedNodes }
 				if (hasVerifiedNeighbor)
 				{
 					val uuidBytes = myUUID.toByteArray(Charsets.UTF_8)
@@ -827,7 +838,7 @@ class MeshService : Service()
 
 		val envelope = packFloodEnvelope(packetId, ttl, innerPayload)
 		var sentCount = 0
-		endpointToUUIDMap.forEach { (epId, uuid) ->
+		connectedEndpoints.forEach { (epId, uuid) ->
 			if (uuid in verifiedNodes)
 			{
 				Log.d("MeshService", "Sending flood packet ${innerPayload[0]} to verified peer $uuid")
@@ -840,7 +851,7 @@ class MeshService : Service()
 
 	private fun handleFloodEnvelope(fromEndpointId: String, body: ByteArray)
 	{
-		val neighborUuid = endpointToUUIDMap[fromEndpointId] ?: return
+		val neighborUuid = connectedEndpoints[fromEndpointId] ?: return
 		if (neighborUuid !in verifiedNodes)
 		{
 			Log.w("MeshService", "Dropped flood from unverified neighbor $neighborUuid (verifiedNodes=$verifiedNodes)")
@@ -876,7 +887,7 @@ class MeshService : Service()
 
 		if (ttl > 1) {
 			val nextEnvelope = packFloodEnvelope(packetId, (ttl - 1).toByte(), innerPayload)
-			endpointToUUIDMap.forEach { (epId, uuid) ->
+			connectedEndpoints.forEach { (epId, uuid) ->
 				if (epId != fromEndpointId && uuid in verifiedNodes) {
 					connectionsClient.sendPayload(epId, Payload.fromBytes(nextEnvelope))
 				}
