@@ -1,5 +1,6 @@
 package com.nkminion.nodus.service
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -136,6 +137,7 @@ class MeshService : Service()
 	private val lastInboundFloodTime = ConcurrentHashMap<String, Long>()
 	private val lastOutboundFloodTime = AtomicLong(0L)
 
+	@Volatile
 	var currentSessionDisplayName: String = "Node"
 
 	private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback()
@@ -571,6 +573,7 @@ class MeshService : Service()
 			connectionsClient.stopDiscovery()
 			connectionsClient.stopAllEndpoints()
 		}
+		PeerRepository.clearAll()
 		instance = null
 	}
 
@@ -584,12 +587,27 @@ class MeshService : Service()
 			return START_NOT_STICKY
 		}
 
-		ServiceCompat.startForeground(
-			this,
-			100,
-			buildForegroundNotification(PeerRepository.peers.value.size),
-			ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-		)
+		try
+		{
+			ServiceCompat.startForeground(
+				this,
+				100,
+				buildForegroundNotification(PeerRepository.peers.value.size),
+				ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+			)
+		}
+		catch (e: ForegroundServiceStartNotAllowedException)
+		{
+			Log.e("MeshService", "Foreground service start not allowed: ${e.message}")
+			stopSelf()
+			return START_NOT_STICKY
+		}
+		catch (e: SecurityException)
+		{
+			Log.e("MeshService", "Missing FGS/connected-device permission: ${e.message}")
+			stopSelf()
+			return START_NOT_STICKY
+		}
 		isForegroundStarted = true
 
 		startMesh()
@@ -658,22 +676,32 @@ class MeshService : Service()
 			.setStrategy(Strategy.P2P_CLUSTER)
 			.build()
 
-		connectionsClient.startAdvertising(
-			myUUID,
-			this.serviceID,
-			connectionLifecycleCallback,
-			advertisingOptions
-		)
-		.addOnSuccessListener { Log.d("MeshService", "Advertising started successfully") }
-		.addOnFailureListener { e -> Log.e("MeshService", "Advertising failed: ${e.message}") }
+		try
+		{
+			connectionsClient.startAdvertising(
+				myUUID,
+				this.serviceID,
+				connectionLifecycleCallback,
+				advertisingOptions
+			)
+				.addOnSuccessListener { Log.d("MeshService", "Advertising started successfully") }
+				.addOnFailureListener { e -> Log.e("MeshService", "Advertising failed: ${e.message}") }
 
-		connectionsClient.startDiscovery(
-			this.serviceID,
-			endpointDiscoveryCallback,
-			discoveryOptions
-		)
-		.addOnSuccessListener { Log.d("MeshService", "Discovery started successfully") }
-		.addOnFailureListener { e -> Log.e("MeshService", "Discovery failed: ${e.message}") }
+			connectionsClient.startDiscovery(
+				this.serviceID,
+				endpointDiscoveryCallback,
+				discoveryOptions
+			)
+				.addOnSuccessListener { Log.d("MeshService", "Discovery started successfully") }
+				.addOnFailureListener { e -> Log.e("MeshService", "Discovery failed: ${e.message}") }
+		}
+		catch (e: SecurityException)
+		{
+			Log.e("MeshService", "Missing Nearby permissions in startMesh: ${e.message}")
+			isMeshStarted = false
+			stopSelf()
+			return
+		}
 
 		startPresenceBeaconLoop()
 	}
@@ -1487,7 +1515,7 @@ class MeshService : Service()
 				flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
 				putExtra("NAVIGATE_TO_PEER", senderUuid)
 			},
-			PendingIntent.FLAG_IMMUTABLE
+			PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 		)
 
 		val notif = NotificationCompat.Builder(this, "NodusMessagesChannelID")

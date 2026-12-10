@@ -94,4 +94,11 @@ object PeerRepository
 			}
 		}
 	}
+
+	fun clearAll()
+	{
+		_peers.value = emptyList()
+		clearSasVerification()
+		activeChatPeerUuid = null
+	}
 }
