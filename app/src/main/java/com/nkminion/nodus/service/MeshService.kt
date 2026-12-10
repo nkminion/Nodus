@@ -1015,11 +1015,10 @@ class MeshService : Service()
 		val buffer = ByteBuffer.wrap(body)
 		val packetId = buffer.long
 		val ttl = buffer.get()
+		if (ttl !in 1..MAX_TTL) return
 
-		synchronized(seenPacketIds) {
-			if (seenPacketIds.containsKey(packetId)) return
-			seenPacketIds[packetId] = true
-		}
+		val alreadySeen = synchronized(seenPacketIds) { seenPacketIds.containsKey(packetId) }
+		if (alreadySeen) return
 
 		val innerPayload = ByteArray(buffer.remaining()).also { buffer.get(it) }
 		val innerType = innerPayload.firstOrNull()?.let { PayloadType.fromByte(it) }
@@ -1033,6 +1032,11 @@ class MeshService : Service()
 			val now = System.currentTimeMillis()
 			if (now - (lastInboundFloodTime[fromEndpointId] ?: 0L) < RATE_LIMIT_MS) return
 			lastInboundFloodTime[fromEndpointId] = now
+		}
+
+		synchronized(seenPacketIds) {
+			if (seenPacketIds.containsKey(packetId)) return
+			seenPacketIds[packetId] = true
 		}
 		val hops = (MAX_TTL - ttl) + 1
 
