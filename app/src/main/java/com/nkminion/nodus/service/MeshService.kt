@@ -51,9 +51,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.nio.BufferUnderflowException
 import java.nio.ByteBuffer
+import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.spec.X509EncodedKeySpec
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -99,7 +101,6 @@ class MeshService : Service()
 	private val peerLastSeen = ConcurrentHashMap<String, Long>()
 	private val localKeyPairs = ConcurrentHashMap<String, KeyPair>()
 	private val multiHopLocalKeyPairs = ConcurrentHashMap<String, KeyPair>()
-	private val lastMultiHopTimestamp = ConcurrentHashMap<String, Long>()
 	private val lastBeaconTimestamp = ConcurrentHashMap<String, Long>()
 	private val activeSessionKeys = ConcurrentHashMap<String, ByteArray>()
 	private val peerEcdhPublicKeys = ConcurrentHashMap<String, ByteArray>()
@@ -1249,42 +1250,35 @@ class MeshService : Service()
 					val buf = ByteBuffer.wrap(innerBody)
 
 					val reqLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < reqLen + 2) return
 					val requesterUuid =
 						ByteArray(reqLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 
 					val bridgeLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < bridgeLen + 2) return
 					val bridgeUuid =
 						ByteArray(bridgeLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 
 					val targetLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < targetLen + 2) return
 					val targetUuid =
 						ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 
-					if (targetUuid == myUUID)
-					{
-						serviceScope.launch {
-							val existing = nodeDao.getNodeById(requesterUuid)
-							val alreadyVerified =
-								existing?.trustStatus == "VerifiedSAS" || existing?.trustStatus == "VerifiedMutual"
-							if (!alreadyVerified && !pendingMutualVerifications.containsKey(
-									requesterUuid
-								)
-							)
-							{
-								delay(600L.milliseconds)
-								requestMutualVerification(requesterUuid)
-							}
-						}
-						return
-					}
-
-					if (requesterUuid != myUUID) return
+					if (targetUuid != myUUID && requesterUuid != myUUID) return
+					if (runCatching { UUID.fromString(requesterUuid); UUID.fromString(bridgeUuid); UUID.fromString(targetUuid) }.isFailure) return
 
 					val pubKeyLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < pubKeyLen) return
 					val targetPubKeyBase64 =
 						ByteArray(pubKeyLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 
 					val signatureBytes = ByteArray(buf.remaining()).also { buf.get(it) }
+					val isValidEcKey = runCatching {
+						val raw = Base64.decode(targetPubKeyBase64, Base64.NO_WRAP)
+						KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(raw))
+					}.isSuccess
+					if (!isValidEcKey) return
+					if (requesterUuid == myUUID && !pendingMutualVerifications.containsKey(targetUuid)) return
 
 					serviceScope.launch {
 						val bridgeNode = nodeDao.getNodeById(bridgeUuid)
@@ -1307,42 +1301,53 @@ class MeshService : Service()
 								data = attestationPayload,
 								signatureBytes = signatureBytes
 							)
-							if (isValid)
-							{
-								pendingMutualVerifications.remove(targetUuid)?.cancel()
-								val existingTarget = nodeDao.getNodeById(targetUuid)
-								if (existingTarget?.trustStatus == "VerifiedSAS")
-								{
-									Log.w("MeshService", "Ignoring MutualVerifyResponse for already SAS-verified $targetUuid")
-									return@launch
-								}
-								nodeDao.insertNode(
-									NodeEntity(
-										nodeId = targetUuid,
-										displayName = getPeerLabel(targetUuid),
-										publicKey = targetPubKeyBase64,
-										trustStatus = "VerifiedMutual",
-										lastSeen = System.currentTimeMillis()
-									)
-								)
-								verifiedNodes = verifiedNodes + targetUuid
-								PeerRepository.addOrUpdatePeer(
-									Peer(
-										getPeerLabel(targetUuid),
-										targetUuid,
-										true,
-										2
-									)
-								)
-								PeerRepository.setPeerVerified(targetUuid, true)
-								showMutualVerificationNotification(targetUuid, bridgeUuid)
-								Log.d("MeshService","Mutually verified $targetUuid via bridge $bridgeUuid")
-								initiateMultiHopKeyExchange(targetUuid)
-							}
-							else
+							if (!isValid)
 							{
 								Log.w("MeshService", "Invalid MutualVerifyResponse signature for $targetUuid from $bridgeUuid")
+								return@launch
 							}
+
+							if (targetUuid == myUUID)
+							{
+								val existing = nodeDao.getNodeById(requesterUuid)
+								val alreadyVerified = existing?.trustStatus == "VerifiedSAS" || existing?.trustStatus == "VerifiedMutual"
+								if (!alreadyVerified && !pendingMutualVerifications.containsKey(requesterUuid))
+								{
+									delay(600L.milliseconds)
+									verifyPeer(requesterUuid)
+								}
+								return@launch
+							}
+
+							if (pendingMutualVerifications.remove(targetUuid)?.also { it.cancel() } == null) return@launch
+							val existingTarget = nodeDao.getNodeById(targetUuid)
+							if (existingTarget?.trustStatus == "VerifiedSAS" || existingTarget?.trustStatus == "VerifiedMutual")
+							{
+								Log.w("MeshService", "Ignoring MutualVerifyResponse for already verified $targetUuid")
+								return@launch
+							}
+							nodeDao.insertNode(
+								NodeEntity(
+									nodeId = targetUuid,
+									displayName = getPeerLabel(targetUuid),
+									publicKey = targetPubKeyBase64,
+									trustStatus = "VerifiedMutual",
+									lastSeen = System.currentTimeMillis()
+								)
+							)
+							verifiedNodes = verifiedNodes + targetUuid
+							PeerRepository.addOrUpdatePeer(
+								Peer(
+									getPeerLabel(targetUuid),
+									targetUuid,
+									true,
+									2
+								)
+							)
+							PeerRepository.setPeerVerified(targetUuid, true)
+							showMutualVerificationNotification(targetUuid, bridgeUuid)
+							Log.d("MeshService", "Mutually verified $targetUuid via bridge $bridgeUuid")
+							initiateMultiHopKeyExchange(targetUuid)
 						}
 					}
 				}
@@ -1393,13 +1398,17 @@ class MeshService : Service()
 					}
 
 					ratchetLockFor(senderUuid).withLock {
-						val prevTs = lastMultiHopTimestamp[senderUuid] ?: 0L
-						if (timestamp <= prevTs)
+						if (secureKeyStore.getRatchetState(senderUuid) != null)
 						{
-							Log.w("MeshService", "Replayed or stale MultiHopKeyExchange from $senderUuid")
+							Log.d("MeshService", "Ignoring MultiHopKeyExchange for $senderUuid; ratchet already active")
 							return@withLock
 						}
-						lastMultiHopTimestamp[senderUuid] = timestamp
+
+						if (!isReply && multiHopLocalKeyPairs.containsKey(senderUuid) && myUUID < senderUuid)
+						{
+							initiateMultiHopKeyExchange(senderUuid, isReply = false, forceReset = false)
+							return@withLock
+						}
 
 						val myKeyPair = if (isReply)
 						{
