@@ -51,6 +51,7 @@ import kotlinx.coroutines.withContext
 import java.nio.BufferUnderflowException
 import java.nio.ByteBuffer
 import java.security.KeyPair
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -100,6 +101,7 @@ class MeshService : Service()
 	private val pendingMutualVerifications = ConcurrentHashMap<String, Job>()
 	private val confirmedSasPeers = ConcurrentHashMap.newKeySet<String>()
 	private val pendingPeerIdentities = ConcurrentHashMap<String, Pair<String, String>>()
+	private val pendingPeerIdentityKeys = ConcurrentHashMap<String, ByteArray>()
 	private val ratchetLocks = ConcurrentHashMap<String, Mutex>()
 	private fun ratchetLockFor(peerUuid: String): Mutex = ratchetLocks.computeIfAbsent(peerUuid) { Mutex() }
 
@@ -239,6 +241,7 @@ class MeshService : Service()
 				peerEcdhPublicKeys.remove(uuid)
 				confirmedSasPeers.remove(uuid)
 				pendingPeerIdentities.remove(uuid)
+				pendingPeerIdentityKeys.remove(uuid)
 				PeerRepository.removePeerByUUID(uuid)
 				if (PeerRepository.activeSasVerification.value?.peerUuid == uuid)
 				{
@@ -263,18 +266,53 @@ class MeshService : Service()
 
 			when (type) {
 				PayloadType.KeyExchange -> {
-					if (body.size < 2) return
-					val isReply = body[0] == 1.toByte()
-					val peerPubBytes = body.copyOfRange(1, body.size)
-
 					val peerUUID = connectedEndpoints[endpointId] ?: return
+					val parsed = try
+					{
+						if (body.size < 7) return
+						val buf = ByteBuffer.wrap(body)
+						val reply = buf.get() == 1.toByte()
+						val ephLen = buf.short.toInt() and 0xFFFF
+						if (buf.remaining() < ephLen + 2) return
+						val eph = ByteArray(ephLen).also { buf.get(it) }
+						val idLen = buf.short.toInt() and 0xFFFF
+						if (buf.remaining() < idLen + 2) return
+						val idPub = ByteArray(idLen).also { buf.get(it) }
+						val sigLen = buf.short.toInt() and 0xFFFF
+						if (buf.remaining() < sigLen) return
+						val sig = ByteArray(sigLen).also { buf.get(it) }
+						arrayOf(reply, eph, idPub, sig)
+					}
+					catch (_: BufferUnderflowException)
+					{
+						Log.w("MeshService", "Malformed KeyExchange dropped")
+						return
+					}
+
+					val isReply = parsed[0] as Boolean
+					val peerPubBytes = parsed[1] as ByteArray
+					val peerIdPubBytes = parsed[2] as ByteArray
+					val sigBytes = parsed[3] as ByteArray
+
+					val signedData = "$peerUUID:$myUUID:".toByteArray(Charsets.UTF_8) + peerPubBytes
+					if (!CryptoManager.verifySignature(peerIdPubBytes, signedData, sigBytes))
+					{
+						Log.w("MeshService", "Invalid KeyExchange identity signature from $peerUUID")
+						return
+					}
 					confirmedSasPeers.remove(peerUUID)
+					pendingPeerIdentities.remove(peerUUID)
+					pendingPeerIdentityKeys.remove(peerUUID)
 					sentIdentities.remove(endpointId)
 
 					val myKeyPair = if (!isReply) {
 						val freshPair = CryptoManager.generateEcKeyPair()
 						localKeyPairs[endpointId] = freshPair
-						val responsePacket = byteArrayOf(PayloadType.KeyExchange.code, 1) + freshPair.public.encoded
+						val responsePacket = buildKeyExchangePacket(
+							isReply = true,
+							peerUuid = peerUUID,
+							ephPubBytes = freshPair.public.encoded
+						)
 						connectionsClient.sendPayload(endpointId, Payload.fromBytes(responsePacket))
 						freshPair
 					}
@@ -290,10 +328,13 @@ class MeshService : Service()
 						return
 					}
 					activeSessionKeys[peerUUID] = sessionKey
+					pendingPeerIdentityKeys[peerUUID] = peerIdPubBytes
 
 					val sasCode = CryptoManager.generateSasCode(
 						myPubKey = myKeyPair.public.encoded,
 						peerPubKey = peerPubBytes,
+						myIdentityPub = secureKeyStore.getMyIdentityPublicKeyBytes(),
+						peerIdentityPub = peerIdPubBytes,
 						sharedSecret = sessionKey
 					)
 
@@ -308,18 +349,40 @@ class MeshService : Service()
 				}
 				PayloadType.IdentityAnnounce -> {
 					val peerUUID = connectedEndpoints[endpointId] ?: return
-					if (body.size < 2) return
+					val sessionKey = activeSessionKeys[peerUUID] ?: return
+					val expectedIdPub = pendingPeerIdentityKeys[peerUUID] ?: return
+					if (body.size < 36) return // 2B keyLen + 2B nameLen + 32B HMAC
 
-					val buffer = ByteBuffer.wrap(body)
-					val publicKeyLen = buffer.short.toInt() and 0xFFFF
-					if (body.size < 2 + publicKeyLen) return
+					val bodyWithoutMac = body.copyOfRange(0, body.size - 32)
+					val receivedMac = body.copyOfRange(body.size - 32, body.size)
+					if (!CryptoManager.verifySessionMac(sessionKey, bodyWithoutMac, receivedMac))
+					{
+						Log.w("MeshService", "Invalid IdentityAnnounce MAC from $peerUUID")
+						return
+					}
 
-					val peerIdentityPublicKey = ByteArray(publicKeyLen)
-					buffer.get(peerIdentityPublicKey)
+					val (peerIdentityPublicKey, peerName) = try
+					{
+						val buffer = ByteBuffer.wrap(bodyWithoutMac)
+						val publicKeyLen = buffer.short.toInt() and 0xFFFF
+						if (buffer.remaining() < publicKeyLen + 2) return
+						val keyBytes = ByteArray(publicKeyLen).also { buffer.get(it) }
+						val nameLen = buffer.short.toInt() and 0xFFFF
+						if (buffer.remaining() < nameLen) return
+						val nameBytes = ByteArray(nameLen).also { buffer.get(it) }
+						keyBytes to String(nameBytes, Charsets.UTF_8)
+					}
+					catch (_: BufferUnderflowException)
+					{
+						Log.w("MeshService", "Malformed IdentityAnnounce dropped")
+						return
+					}
 
-					val peerNameBytes = ByteArray(buffer.remaining())
-					buffer.get(peerNameBytes)
-					val peerName = String(peerNameBytes, Charsets.UTF_8)
+					if (!MessageDigest.isEqual(peerIdentityPublicKey, expectedIdPub))
+					{
+						Log.w("MeshService", "IdentityAnnounce key mismatch for $peerUUID")
+						return
+					}
 
 					PeerRepository.updatePeerDisplayName(peerUUID, peerName)
 					serviceScope.launch {
@@ -336,7 +399,7 @@ class MeshService : Service()
 					{
 						if (!hasSentIdentityTo(endpointId))
 						{
-							connectionsClient.sendPayload(endpointId, Payload.fromBytes(buildIdentityPacket()))
+							connectionsClient.sendPayload(endpointId, Payload.fromBytes(buildIdentityPacket(sessionKey)))
 							markIdentitySent(endpointId)
 						}
 						completeSasVerification(peerUUID, endpointId, peerName, publicKeyBase64)
@@ -358,18 +421,35 @@ class MeshService : Service()
 		}
 	}
 
-	private fun buildIdentityPacket(): ByteArray
+	private fun buildKeyExchangePacket(isReply: Boolean, peerUuid: String, ephPubBytes: ByteArray): ByteArray
+	{
+		val idPubBytes = secureKeyStore.getMyIdentityPublicKeyBytes()
+		val sig = secureKeyStore.signData("$myUUID:$peerUuid:".toByteArray(Charsets.UTF_8) + ephPubBytes)
+		val buffer = ByteBuffer.allocate(1 + 1 + 2 + ephPubBytes.size + 2 + idPubBytes.size + 2 + sig.size)
+		buffer.put(PayloadType.KeyExchange.code)
+		buffer.put(if (isReply) 1.toByte() else 0.toByte())
+		buffer.putShort(ephPubBytes.size.toShort())
+		buffer.put(ephPubBytes)
+		buffer.putShort(idPubBytes.size.toShort())
+		buffer.put(idPubBytes)
+		buffer.putShort(sig.size.toShort())
+		buffer.put(sig)
+		return buffer.array()
+	}
+	private fun buildIdentityPacket(sessionKey: ByteArray): ByteArray
 	{
 		val publicKeyBytes = secureKeyStore.getMyIdentityPublicKeyBytes()
 		val nameBytes = currentSessionDisplayName.toByteArray(Charsets.UTF_8)
 
-		val buffer = ByteBuffer.allocate(1 + 2 + publicKeyBytes.size + nameBytes.size)
-		buffer.put(PayloadType.IdentityAnnounce.code)
-		buffer.putShort(publicKeyBytes.size.toShort())
-		buffer.put(publicKeyBytes)
-		buffer.put(nameBytes)
+		val body = ByteBuffer.allocate(2 + publicKeyBytes.size + 2 + nameBytes.size).apply {
+			putShort(publicKeyBytes.size.toShort())
+			put(publicKeyBytes)
+			putShort(nameBytes.size.toShort())
+			put(nameBytes)
+		}.array()
+		val mac = CryptoManager.computeSessionMac(sessionKey, body)
 
-		return buffer.array()
+		return byteArrayOf(PayloadType.IdentityAnnounce.code) + body + mac
 	}
 
 	fun getOrCreateUUID() : String
@@ -562,13 +642,19 @@ class MeshService : Service()
 
 	fun startKeyExchange(endpointId: String)
 	{
-		connectedEndpoints[endpointId]?.let { confirmedSasPeers.remove(it) }
+		val peerUuid = connectedEndpoints[endpointId] ?: return
+		confirmedSasPeers.remove(peerUuid)
+		pendingPeerIdentities.remove(peerUuid)
+		pendingPeerIdentityKeys.remove(peerUuid)
 		sentIdentities.remove(endpointId)
 		val keyPair = CryptoManager.generateEcKeyPair()
 		localKeyPairs[endpointId] = keyPair
 
-		val pubKeyBytes = keyPair.public.encoded
-		val packet = byteArrayOf(PayloadType.KeyExchange.code, 0) + pubKeyBytes
+		val packet = buildKeyExchangePacket(
+			isReply = false,
+			peerUuid = peerUuid,
+			ephPubBytes = keyPair.public.encoded
+		)
 		connectionsClient.sendPayload(endpointId, Payload.fromBytes(packet))
 	}
 
@@ -583,7 +669,7 @@ class MeshService : Service()
 				if (!hasSentIdentityTo(endpointId)) {
 					connectionsClient.sendPayload(
 						endpointId,
-						Payload.fromBytes(buildIdentityPacket())
+						Payload.fromBytes(buildIdentityPacket(sessionKey))
 					)
 					markIdentitySent(endpointId)
 				}
@@ -598,6 +684,7 @@ class MeshService : Service()
 	private fun completeSasVerification(peerUuid: String, endpointId: String, peerName: String, publicKeyBase64: String)
 	{
 		pendingPeerIdentities.remove(peerUuid)
+		pendingPeerIdentityKeys.remove(peerUuid)
 		serviceScope.launch {
 			ratchetLockFor(peerUuid).withLock {
 				initialiseRatchetIfNeeded(peerUuid, endpointId)
@@ -621,6 +708,7 @@ class MeshService : Service()
 		peerEcdhPublicKeys.remove(peerUuid)
 		confirmedSasPeers.remove(peerUuid)
 		pendingPeerIdentities.remove(peerUuid)
+		pendingPeerIdentityKeys.remove(peerUuid)
 		connectedEndpoints.entries.firstOrNull { it.value == peerUuid }?.key?.let { epId ->
 			localKeyPairs.remove(epId)
 			sentIdentities.remove(epId)

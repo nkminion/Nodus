@@ -136,18 +136,22 @@ object CryptoManager
 	fun generateSasCode(
 		myPubKey: ByteArray,
 		peerPubKey: ByteArray,
+		myIdentityPub: ByteArray,
+		peerIdentityPub: ByteArray,
 		sharedSecret: ByteArray
 	): String
 	{
 		val digest = MessageDigest.getInstance("SHA-256")
+		val myMaterial = myPubKey + myIdentityPub
+		val peerMaterial = peerPubKey + peerIdentityPub
 
-		val compareResult = compareByteArrays(myPubKey, peerPubKey)
+		val compareResult = compareByteArrays(myMaterial, peerMaterial)
 		if (compareResult <= 0) {
-			digest.update(myPubKey)
-			digest.update(peerPubKey)
+			digest.update(myMaterial)
+			digest.update(peerMaterial)
 		} else {
-			digest.update(peerPubKey)
-			digest.update(myPubKey)
+			digest.update(peerMaterial)
+			digest.update(myMaterial)
 		}
 		digest.update(sharedSecret)
 
@@ -187,6 +191,20 @@ object CryptoManager
 			counter++
 		}
 		return okm
+	}
+
+	fun computeSessionMac(sessionKey: ByteArray, data: ByteArray): ByteArray
+	{
+		val authKey = hkdfSha256(ByteArray(32), sessionKey, "NodusIdentityAuth".toByteArray(), 32)
+		val mac = Mac.getInstance("HmacSHA256")
+		mac.init(SecretKeySpec(authKey, "HmacSHA256"))
+		return mac.doFinal(data)
+	}
+
+	fun verifySessionMac(sessionKey: ByteArray, data: ByteArray, expectedMac: ByteArray): Boolean
+	{
+		val actualMac = computeSessionMac(sessionKey, data)
+		return MessageDigest.isEqual(actualMac, expectedMac)
 	}
 	private fun kdfRk(rootKey: ByteArray, dhOut: ByteArray): Pair<ByteArray, ByteArray>
     {
