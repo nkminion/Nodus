@@ -71,6 +71,7 @@ data class RatchetState(
 object CryptoManager
 {
 	private const val MAX_SKIP = 50
+	private const val MAX_SKIPPED_KEYS = 200
 	const val CHAR_LIMIT = 256
 	private fun compareByteArrays(a: ByteArray, b: ByteArray): Int
 	{
@@ -250,17 +251,22 @@ object CryptoManager
 		val (nextCks, msgKey) = kdfCk(currentCks)
 		val plaintextBytes = plaintext.take(CHAR_LIMIT).toByteArray(Charsets.UTF_8)
 
+		val dhPub = workingState.dhsPublic
+		val headerBytes = ByteBuffer.allocate(2 + dhPub.size + 4 + 4).apply {
+			putShort(dhPub.size.toShort())
+			put(dhPub)
+			putInt(workingState.prevChainLen)
+			putInt(workingState.sendCount)
+		}.array()
+
 		val cipher = Cipher.getInstance("AES/GCM/NoPadding")
 		cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(msgKey, "AES"))
+		cipher.updateAAD(headerBytes)
 		val iv = cipher.iv
 		val ciphertext = cipher.doFinal(plaintextBytes)
 
-		val dhPub = workingState.dhsPublic
-		val buffer = ByteBuffer.allocate(2 + dhPub.size + 4 + 4 + iv.size + ciphertext.size)
-		buffer.putShort(dhPub.size.toShort())
-		buffer.put(dhPub)
-		buffer.putInt(workingState.prevChainLen)
-		buffer.putInt(workingState.sendCount)
+		val buffer = ByteBuffer.allocate(headerBytes.size + iv.size + ciphertext.size)
+		buffer.put(headerBytes)
 		buffer.put(iv)
 		buffer.put(ciphertext)
 
@@ -269,19 +275,25 @@ object CryptoManager
 
 	fun ratchetDecrypt(state: RatchetState, packetBytes: ByteArray): Pair<RatchetState, String>
     {
+		if (packetBytes.size < 2) throw IllegalArgumentException("Packet too short")
 		val buffer = ByteBuffer.wrap(packetBytes)
 		val dhLen = buffer.short.toInt() and 0xFFFF
+		if (buffer.remaining() < dhLen + 4 + 4 + 12) throw IllegalArgumentException("Malformed ratchet packet")
 		val headerDhPub = ByteArray(dhLen).also { buffer.get(it) }
 		val prevChainLen = buffer.int
 		val msgNum = buffer.int
+		if (prevChainLen < 0 || msgNum < 0) throw SecurityException("Invalid ratchet counter")
+		val headerBytes = packetBytes.copyOfRange(0, 2 + dhLen + 4 + 4)
 		val iv = ByteArray(12).also { buffer.get(it) }
 		val ciphertext = ByteArray(buffer.remaining()).also { buffer.get(it) }
 
 		var workingState = state
 		val skippedId = "${Base64.encodeToString(headerDhPub, Base64.NO_WRAP)}:$msgNum"
 
-		workingState.skippedKeys.remove(skippedId)?.let { skippedMk ->
-			return workingState to decryptWithKey(skippedMk, iv, ciphertext)
+		workingState.skippedKeys[skippedId]?.let { skippedMk ->
+			val plaintext = decryptWithKey(skippedMk, iv, ciphertext, headerBytes)
+			val updatedSkipped = workingState.skippedKeys.toMutableMap().apply { remove(skippedId) }
+			return workingState.copy(skippedKeys = updatedSkipped) to plaintext
 		}
 
 		if (workingState.dhrPublic == null || !workingState.dhrPublic.contentEquals(headerDhPub))
@@ -293,7 +305,7 @@ object CryptoManager
 		workingState = skipMessageKeys(workingState, msgNum)
 		val currentCkr = workingState.recvChainKey ?: throw IllegalStateException("Receive chain not initialized")
 		val (nextCkr, msgKey) = kdfCk(currentCkr)
-		val plaintext = decryptWithKey(msgKey, iv, ciphertext)
+		val plaintext = decryptWithKey(msgKey, iv, ciphertext, headerBytes)
 
 		return workingState.copy(recvChainKey = nextCkr, recvCount = workingState.recvCount + 1) to plaintext
 	}
@@ -311,6 +323,10 @@ object CryptoManager
 		{
 			val (nextCk, mk) = kdfCk(ckr)
 			newSkipped["$dhrB64:$nr"] = mk
+			if (newSkipped.size > MAX_SKIPPED_KEYS)
+			{
+				newSkipped.keys.firstOrNull()?.let { newSkipped.remove(it) }
+			}
 			ckr = nextCk
 			nr++
 		}
@@ -331,10 +347,11 @@ object CryptoManager
 		)
 	}
 
-	private fun decryptWithKey(msgKey: ByteArray, iv: ByteArray, ciphertext: ByteArray): String
+	private fun decryptWithKey(msgKey: ByteArray, iv: ByteArray, ciphertext: ByteArray, aad: ByteArray): String
 	{
 		val cipher = Cipher.getInstance("AES/GCM/NoPadding")
 		cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(msgKey, "AES"), GCMParameterSpec(128, iv))
+		cipher.updateAAD(aad)
 		return String(cipher.doFinal(ciphertext), Charsets.UTF_8)
 	}
 }
