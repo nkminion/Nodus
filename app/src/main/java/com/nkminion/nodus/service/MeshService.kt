@@ -100,6 +100,7 @@ class MeshService : Service()
 	private val localKeyPairs = ConcurrentHashMap<String, KeyPair>()
 	private val multiHopLocalKeyPairs = ConcurrentHashMap<String, KeyPair>()
 	private val lastMultiHopTimestamp = ConcurrentHashMap<String, Long>()
+	private val lastBeaconTimestamp = ConcurrentHashMap<String, Long>()
 	private val activeSessionKeys = ConcurrentHashMap<String, ByteArray>()
 	private val peerEcdhPublicKeys = ConcurrentHashMap<String, ByteArray>()
 	private val pendingMutualVerifications = ConcurrentHashMap<String, Job>()
@@ -980,13 +981,20 @@ class MeshService : Service()
 				val hasVerifiedNeighbor = connectedEndpoints.values.any { it in verifiedNodes }
 				if (hasVerifiedNeighbor)
 				{
+					val timestamp = System.currentTimeMillis()
+					val name = currentSessionDisplayName
 					val uuidBytes = myUUID.toByteArray(Charsets.UTF_8)
-					val nameBytes = currentSessionDisplayName.toByteArray(Charsets.UTF_8)
-					val beacon = ByteBuffer.allocate(1 + 2 + uuidBytes.size + nameBytes.size).apply {
+					val nameBytes = name.toByteArray(Charsets.UTF_8)
+					val sig = secureKeyStore.signData("$myUUID:$name:$timestamp".toByteArray(Charsets.UTF_8))
+					val beacon = ByteBuffer.allocate(1 + 8 + 2 + uuidBytes.size + 2 + nameBytes.size + 2 + sig.size).apply {
 						put(PayloadType.PresenceBeacon.code)
+						putLong(timestamp)
 						putShort(uuidBytes.size.toShort())
 						put(uuidBytes)
+						putShort(nameBytes.size.toShort())
 						put(nameBytes)
+						putShort(sig.size.toShort())
+						put(sig)
 					}.array()
 					broadcastFlood(beacon, bypassRateLimit = true)
 				}
@@ -1088,18 +1096,52 @@ class MeshService : Service()
 
 		when (innerType) {
 			PayloadType.PresenceBeacon -> {
-				if (innerBody.size < 2) return
-				val buf = ByteBuffer.wrap(innerBody)
-				val uuidLen = buf.short.toInt() and 0xFFFF
-				if (innerBody.size < 2 + uuidLen) return
+				val parsed = try
+				{
+					if (innerBody.size < 14) return
+					val buf = ByteBuffer.wrap(innerBody)
+					val ts = buf.long
+					val uuidLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < uuidLen + 2) return
+					val sender = ByteArray(uuidLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+					val nameLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < nameLen + 2) return
+					val name = ByteArray(nameLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+					val sigLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < sigLen) return
+					val sig = ByteArray(sigLen).also { buf.get(it) }
+					arrayOf(ts, sender, name, sig)
+				}
+				catch (_: BufferUnderflowException)
+				{
+					Log.w("MeshService", "Malformed PresenceBeacon dropped")
+					return
+				}
 
-				val senderUuid = ByteArray(uuidLen).also { buf.get(it) }.toString(Charsets.UTF_8)
-				val beaconName = ByteArray(buf.remaining()).also { buf.get(it) }.toString(Charsets.UTF_8).ifBlank { null }
+				val timestamp = parsed[0] as Long
+				val senderUuid = parsed[1] as String
+				val rawName = parsed[2] as String
+				val beaconName = rawName.ifBlank { null }
+				val sigBytes = parsed[3] as ByteArray
 				if (senderUuid == myUUID) return
-				peerLastSeen[senderUuid] = System.currentTimeMillis()
 
 				serviceScope.launch {
 					val savedNode = nodeDao.getNodeById(senderUuid)
+					if (savedNode?.publicKey != null)
+					{
+						val prevTs = lastBeaconTimestamp[senderUuid] ?: 0L
+						if (timestamp <= prevTs) return@launch
+						val pubKeyBytes = Base64.decode(savedNode.publicKey, Base64.NO_WRAP)
+						val signedData = "$senderUuid:$rawName:$timestamp".toByteArray(Charsets.UTF_8)
+						if (!CryptoManager.verifySignature(pubKeyBytes, signedData, sigBytes))
+						{
+							Log.w("MeshService", "Invalid PresenceBeacon signature for $senderUuid")
+							return@launch
+						}
+						lastBeaconTimestamp[senderUuid] = timestamp
+					}
+					peerLastSeen[senderUuid] = System.currentTimeMillis()
+
 					val isVerified = savedNode?.let {
 						it.trustStatus == "VerifiedSAS" || it.trustStatus == "VerifiedMutual"
 					} ?: false
