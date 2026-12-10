@@ -92,6 +92,8 @@ class MeshService : Service()
 	private val discoveredEndpoints = ConcurrentHashMap<String, String>()
 	private val initiatingEndpoints = ConcurrentHashMap<String, String>()
 	private val connectedEndpoints = ConcurrentHashMap<String, String>()
+	private val authenticatedEndpoints = ConcurrentHashMap.newKeySet<String>()
+	private val pendingAuthChallenges = ConcurrentHashMap<String, ByteArray>()
 	private val pendingConnections = ConcurrentHashMap.newKeySet<String>()
 	private val peerLastSeen = ConcurrentHashMap<String, Long>()
 	private val localKeyPairs = ConcurrentHashMap<String, KeyPair>()
@@ -216,6 +218,10 @@ class MeshService : Service()
 			if (result.status.isSuccess && remoteUuid != null)
 			{
 				connectedEndpoints[endpointId] = remoteUuid
+				if (remoteUuid in verifiedNodes)
+				{
+					sendAuthChallenge(endpointId)
+				}
 				Log.d("MeshService", "Connected successfully to: $endpointId")
 			}
 			else
@@ -230,6 +236,8 @@ class MeshService : Service()
 			Log.d("MeshService", "Disconnected from: $endpointId")
 			pendingConnections.remove(endpointId)
 			initiatingEndpoints.remove(endpointId)
+			authenticatedEndpoints.remove(endpointId)
+			pendingAuthChallenges.remove(endpointId)
 			localKeyPairs.remove(endpointId)
 			sentIdentities.remove(endpointId)
 			lastInboundFloodTime.remove(endpointId)
@@ -346,6 +354,35 @@ class MeshService : Service()
 				}
 				PayloadType.ChatAck -> {
 					Log.d("MeshService", "Received ACK from $endpointId")
+				}
+				PayloadType.VerifyChallenge -> {
+					val peerUUID = connectedEndpoints[endpointId] ?: return
+					if (body.size != 32) return
+					val sig = secureKeyStore.signData("$myUUID:$peerUUID:".toByteArray(Charsets.UTF_8) + body)
+					val response = byteArrayOf(PayloadType.VerifyResponse.code) + sig
+					connectionsClient.sendPayload(endpointId, Payload.fromBytes(response))
+				}
+				PayloadType.VerifyResponse -> {
+					val peerUUID = connectedEndpoints[endpointId] ?: return
+					val nonce = pendingAuthChallenges.remove(endpointId) ?: return
+					serviceScope.launch {
+						val node = nodeDao.getNodeById(peerUUID)
+						val isTrusted = node?.trustStatus == "VerifiedSAS" || node?.trustStatus == "VerifiedMutual"
+						val pubKeyB64 = node?.publicKey
+						if (!isTrusted || pubKeyB64 == null) return@launch
+						val pubKeyBytes = Base64.decode(pubKeyB64, Base64.NO_WRAP)
+						val signedData = "$peerUUID:$myUUID:".toByteArray(Charsets.UTF_8) + nonce
+						if (CryptoManager.verifySignature(pubKeyBytes, signedData, body))
+						{
+							authenticatedEndpoints.add(endpointId)
+							Log.d("MeshService", "Authenticated verified neighbor $peerUUID ($endpointId)")
+						}
+						else
+						{
+							Log.w("MeshService", "Auth challenge failed for $peerUUID ($endpointId)")
+							connectionsClient.disconnectFromEndpoint(endpointId)
+						}
+					}
 				}
 				PayloadType.IdentityAnnounce -> {
 					val peerUUID = connectedEndpoints[endpointId] ?: return
@@ -685,6 +722,8 @@ class MeshService : Service()
 	{
 		pendingPeerIdentities.remove(peerUuid)
 		pendingPeerIdentityKeys.remove(peerUuid)
+		authenticatedEndpoints.add(endpointId)
+		verifiedNodes = verifiedNodes + peerUuid
 		serviceScope.launch {
 			ratchetLockFor(peerUuid).withLock {
 				initialiseRatchetIfNeeded(peerUuid, endpointId)
@@ -780,7 +819,7 @@ class MeshService : Service()
 					return@withLock null
 				}
 
-				if (connectedEndpoints.values.none { it in verifiedNodes }) return@withLock null
+				if (connectedEndpoints.none { (epId, uuid) -> epId in authenticatedEndpoints && uuid in verifiedNodes }) return@withLock null
 
 				val now = System.currentTimeMillis()
 				val prev = lastOutboundFloodTime.get()
@@ -947,7 +986,7 @@ class MeshService : Service()
 		val envelope = packFloodEnvelope(packetId, ttl, innerPayload)
 		var sentCount = 0
 		connectedEndpoints.forEach { (epId, uuid) ->
-			if (uuid in verifiedNodes)
+			if (epId in authenticatedEndpoints && uuid in verifiedNodes)
 			{
 				Log.d("MeshService", "Sending flood packet ${innerPayload[0]} to verified peer $uuid")
 				connectionsClient.sendPayload(epId, Payload.fromBytes(envelope))
@@ -960,9 +999,9 @@ class MeshService : Service()
 	private fun handleFloodEnvelope(fromEndpointId: String, body: ByteArray)
 	{
 		val neighborUuid = connectedEndpoints[fromEndpointId] ?: return
-		if (neighborUuid !in verifiedNodes)
+		if (fromEndpointId !in authenticatedEndpoints || neighborUuid !in verifiedNodes)
 		{
-			Log.w("MeshService", "Dropped flood from unverified neighbor $neighborUuid (verifiedNodes=$verifiedNodes)")
+			Log.w("MeshService", "Dropped flood from unauthenticated neighbor $neighborUuid")
 			return
 		}
 
@@ -996,7 +1035,7 @@ class MeshService : Service()
 		if (ttl > 1) {
 			val nextEnvelope = packFloodEnvelope(packetId, (ttl - 1).toByte(), innerPayload)
 			connectedEndpoints.forEach { (epId, uuid) ->
-				if (epId != fromEndpointId && uuid in verifiedNodes) {
+				if (epId != fromEndpointId && epId in authenticatedEndpoints && uuid in verifiedNodes) {
 					connectionsClient.sendPayload(epId, Payload.fromBytes(nextEnvelope))
 				}
 			}
@@ -1454,5 +1493,13 @@ class MeshService : Service()
 		{
 			Log.w("MeshService", "Missing notification permission: ${e.message}")
 		}
+	}
+
+	private fun sendAuthChallenge(endpointId: String)
+	{
+		val nonce = ByteArray(32).also { secureRandom.nextBytes(it) }
+		pendingAuthChallenges[endpointId] = nonce
+		val packet = byteArrayOf(PayloadType.VerifyChallenge.code) + nonce
+		connectionsClient.sendPayload(endpointId, Payload.fromBytes(packet))
 	}
 }
