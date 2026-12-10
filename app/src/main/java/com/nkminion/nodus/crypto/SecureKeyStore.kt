@@ -74,23 +74,50 @@ class SecureKeyStore(context: Context)
 		}
 	}
 
-	private fun getMasterKey(): SecretKey
+	private fun getMasterKey(): SecretKey?
 	{
-		return keyStore.getKey(masterKeyAlias, null) as SecretKey
+		return try
+		{
+			ensureMasterKeyExists()
+			keyStore.getKey(masterKeyAlias, null) as? SecretKey
+		}
+		catch (e: GeneralSecurityException)
+		{
+			Log.e("SecureKeyStore", "Failed to load master key: ${e.message}")
+			null
+		}
 	}
 
 	fun getMyIdentityPublicKeyBytes(): ByteArray
 	{
-		return keyStore.getCertificate(identityKeyAlias).publicKey.encoded
+		return try
+		{
+			ensureIdentityKeyExists()
+			keyStore.getCertificate(identityKeyAlias)?.publicKey?.encoded ?: ByteArray(0)
+		}
+		catch (e: GeneralSecurityException)
+		{
+			Log.e("SecureKeyStore", "Failed to load identity public key: ${e.message}")
+			ByteArray(0)
+		}
 	}
 
 	fun signData(data: ByteArray): ByteArray
 	{
-		val privateKey = keyStore.getKey(identityKeyAlias,null) as PrivateKey
-		val signature = Signature.getInstance("SHA256withECDSA")
-		signature.initSign(privateKey)
-		signature.update(data)
-		return signature.sign()
+		return try
+		{
+			ensureIdentityKeyExists()
+			val privateKey = keyStore.getKey(identityKeyAlias, null) as? PrivateKey ?: return ByteArray(0)
+			val signature = Signature.getInstance("SHA256withECDSA")
+			signature.initSign(privateKey)
+			signature.update(data)
+			signature.sign()
+		}
+		catch (e: GeneralSecurityException)
+		{
+			Log.e("SecureKeyStore", "Failed to sign data: ${e.message}")
+			ByteArray(0)
+		}
 	}
 
 	fun storeSessionKey(peerUuid: String, sessionKeyBytes: ByteArray)
@@ -121,37 +148,53 @@ class SecureKeyStore(context: Context)
 	fun getRatchetState(peerUuid: String): RatchetState?
     {
 		val raw = loadAndDecrypt("ratchet_$peerUuid") ?: return null
-		val json = JSONObject(String(raw, Charsets.UTF_8))
-		val skippedJson = json.optJSONObject("skipped") ?: JSONObject()
-		val skippedMap = mutableMapOf<String, ByteArray>()
-		skippedJson.keys().forEach { key -> skippedMap[key] = Base64.decode(skippedJson.getString(key), Base64.NO_WRAP) }
+		return try
+		{
+			val json = JSONObject(String(raw, Charsets.UTF_8))
+			val skippedJson = json.optJSONObject("skipped") ?: JSONObject()
+			val skippedMap = mutableMapOf<String, ByteArray>()
+			skippedJson.keys().forEach { key -> skippedMap[key] = Base64.decode(skippedJson.getString(key), Base64.NO_WRAP) }
 
-		return RatchetState(
-			dhsPrivate = Base64.decode(json.getString("dhsPriv"), Base64.NO_WRAP),
-			dhsPublic = Base64.decode(json.getString("dhsPub"), Base64.NO_WRAP),
-			dhrPublic = if (json.isNull("dhrPub")) null else Base64.decode(json.getString("dhrPub"), Base64.NO_WRAP),
-			rootKey = Base64.decode(json.getString("rk"), Base64.NO_WRAP),
-			sendChainKey = if (json.isNull("cks")) null else Base64.decode(json.getString("cks"), Base64.NO_WRAP),
-			recvChainKey = if (json.isNull("ckr")) null else Base64.decode(json.getString("ckr"), Base64.NO_WRAP),
-			sendCount = json.getInt("ns"),
-			recvCount = json.getInt("nr"),
-			prevChainLen = json.getInt("pn"),
-			needsDhRatchet = json.optBoolean("needsDhRatchet", false),
-			skippedKeys = skippedMap
-		)
+			RatchetState(
+				dhsPrivate = Base64.decode(json.getString("dhsPriv"), Base64.NO_WRAP),
+				dhsPublic = Base64.decode(json.getString("dhsPub"), Base64.NO_WRAP),
+				dhrPublic = if (json.isNull("dhrPub")) null else Base64.decode(json.getString("dhrPub"), Base64.NO_WRAP),
+				rootKey = Base64.decode(json.getString("rk"), Base64.NO_WRAP),
+				sendChainKey = if (json.isNull("cks")) null else Base64.decode(json.getString("cks"), Base64.NO_WRAP),
+				recvChainKey = if (json.isNull("ckr")) null else Base64.decode(json.getString("ckr"), Base64.NO_WRAP),
+				sendCount = json.getInt("ns"),
+				recvCount = json.getInt("nr"),
+				prevChainLen = json.getInt("pn"),
+				needsDhRatchet = json.optBoolean("needsDhRatchet", false),
+				skippedKeys = skippedMap
+			)
+		}
+		catch (e: Exception)
+		{
+			Log.e("SecureKeyStore", "Corrupted ratchet state for $peerUuid: ${e.message}")
+			null
+		}
 	}
 
 	private fun encryptAndSave(prefKey: String, data: ByteArray)
 	{
-		val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-		cipher.init(Cipher.ENCRYPT_MODE, getMasterKey())
+		val masterKey = getMasterKey() ?: return
+		try
+		{
+			val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+			cipher.init(Cipher.ENCRYPT_MODE, masterKey)
 
-		val iv = cipher.iv
-		val encryptedBytes = cipher.doFinal(data)
-		val payload = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
+			val iv = cipher.iv
+			val encryptedBytes = cipher.doFinal(data)
+			val payload = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
 			Base64.encodeToString(encryptedBytes, Base64.NO_WRAP)
 
-		prefs.edit(commit = true) { putString(prefKey, payload) }
+			prefs.edit(commit = true) { putString(prefKey, payload) }
+		}
+		catch (e: GeneralSecurityException)
+		{
+			Log.e("SecureKeyStore", "Failed to encrypt $prefKey: ${e.message}")
+		}
 	}
 
 	private fun loadAndDecrypt(prefKey: String): ByteArray?
@@ -166,7 +209,8 @@ class SecureKeyStore(context: Context)
 			val encryptedBytes = Base64.decode(parts[1], Base64.NO_WRAP)
 
 			val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-			cipher.init(Cipher.DECRYPT_MODE, getMasterKey(), GCMParameterSpec(128, iv))
+			val masterKey = getMasterKey() ?: return null
+			cipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(128, iv))
 
 			cipher.doFinal(encryptedBytes)
 		}

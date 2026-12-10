@@ -38,6 +38,7 @@ import com.nkminion.nodus.data.PeerRepository
 import com.nkminion.nodus.database.NodusDatabase
 import com.nkminion.nodus.entity.MessageEntity
 import com.nkminion.nodus.entity.NodeEntity
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -76,7 +77,10 @@ class MeshService : Service()
 		private const val BEACON_INTERVAL_MS = 15000L
 		private const val STALE_PEER_TIMEOUT_MS = 40000L
 	}
-	private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+	private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+		Log.e("MeshService", "Uncaught coroutine exception: ${throwable.message}", throwable)
+	}
+	private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + coroutineExceptionHandler)
 	private var beaconJob: Job? = null
 	private val secureRandom = SecureRandom()
 	private val sentIdentities = ConcurrentHashMap.newKeySet<String>()
