@@ -246,7 +246,11 @@ object CryptoManager
 		)
 	}
 
-	fun ratchetEncrypt(state: RatchetState, plaintext: String): Pair<RatchetState, ByteArray>
+	fun ratchetEncrypt(
+		state: RatchetState,
+		plaintext: String,
+		associatedData: ByteArray = ByteArray(0)
+	): Pair<RatchetState, ByteArray>
     {
 		var workingState = state
 		if (workingState.needsDhRatchet && workingState.dhrPublic != null)
@@ -279,7 +283,7 @@ object CryptoManager
 
 		val cipher = Cipher.getInstance("AES/GCM/NoPadding")
 		cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(msgKey, "AES"))
-		cipher.updateAAD(headerBytes)
+		cipher.updateAAD(headerBytes + associatedData)
 		val iv = cipher.iv
 		val ciphertext = cipher.doFinal(plaintextBytes)
 
@@ -291,7 +295,11 @@ object CryptoManager
 		return workingState.copy(sendChainKey = nextCks, sendCount = workingState.sendCount + 1) to buffer.array()
 	}
 
-	fun ratchetDecrypt(state: RatchetState, packetBytes: ByteArray): Pair<RatchetState, String>
+	fun ratchetDecrypt(
+		state: RatchetState,
+		packetBytes: ByteArray,
+		associatedData: ByteArray = ByteArray(0)
+	): Pair<RatchetState, String>
     {
 		if (packetBytes.size < 2) throw IllegalArgumentException("Packet too short")
 		val buffer = ByteBuffer.wrap(packetBytes)
@@ -302,6 +310,7 @@ object CryptoManager
 		val msgNum = buffer.int
 		if (prevChainLen < 0 || msgNum < 0) throw SecurityException("Invalid ratchet counter")
 		val headerBytes = packetBytes.copyOfRange(0, 2 + dhLen + 4 + 4)
+		val aad = headerBytes + associatedData
 		val iv = ByteArray(12).also { buffer.get(it) }
 		val ciphertext = ByteArray(buffer.remaining()).also { buffer.get(it) }
 
@@ -309,7 +318,7 @@ object CryptoManager
 		val skippedId = "${Base64.encodeToString(headerDhPub, Base64.NO_WRAP)}:$msgNum"
 
 		workingState.skippedKeys[skippedId]?.let { skippedMk ->
-			val plaintext = decryptWithKey(skippedMk, iv, ciphertext, headerBytes)
+			val plaintext = decryptWithKey(skippedMk, iv, ciphertext, aad)
 			val updatedSkipped = workingState.skippedKeys.toMutableMap().apply { remove(skippedId) }
 			return workingState.copy(skippedKeys = updatedSkipped) to plaintext
 		}
@@ -323,7 +332,7 @@ object CryptoManager
 		workingState = skipMessageKeys(workingState, msgNum)
 		val currentCkr = workingState.recvChainKey ?: throw IllegalStateException("Receive chain not initialized")
 		val (nextCkr, msgKey) = kdfCk(currentCkr)
-		val plaintext = decryptWithKey(msgKey, iv, ciphertext, headerBytes)
+		val plaintext = decryptWithKey(msgKey, iv, ciphertext, aad)
 
 		return workingState.copy(recvChainKey = nextCkr, recvCount = workingState.recvCount + 1) to plaintext
 	}

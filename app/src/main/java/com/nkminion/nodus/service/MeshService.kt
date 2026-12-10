@@ -928,7 +928,8 @@ class MeshService : Service()
 
 				val msgUuid = UUID.randomUUID()
 				val msgId = msgUuid.toString()
-				val (updatedState, ratchetCiphertext) = CryptoManager.ratchetEncrypt(state, trimmed)
+				val aad = "$msgId:$myUUID:$targetUuid".toByteArray(Charsets.UTF_8)
+				val (updatedState, ratchetCiphertext) = CryptoManager.ratchetEncrypt(state, trimmed, aad)
 				val senderBytes = myUUID.toByteArray(Charsets.UTF_8)
 				val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
 
@@ -966,8 +967,9 @@ class MeshService : Service()
 	{
 		val senderBytes = myUUID.toByteArray(Charsets.UTF_8)
 		val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
+		val sig = secureKeyStore.signData("$msgUuid:$myUUID:$targetUuid".toByteArray(Charsets.UTF_8))
 
-		val buf = ByteBuffer.allocate(1 + 16 + 2 + senderBytes.size + 2 + targetBytes.size)
+		val buf = ByteBuffer.allocate(1 + 16 + 2 + senderBytes.size + 2 + targetBytes.size + 2 + sig.size)
 		buf.put(PayloadType.ChatAck.code)
 		buf.putLong(msgUuid.mostSignificantBits)
 		buf.putLong(msgUuid.leastSignificantBits)
@@ -975,6 +977,8 @@ class MeshService : Service()
 		buf.put(senderBytes)
 		buf.putShort(targetBytes.size.toShort())
 		buf.put(targetBytes)
+		buf.putShort(sig.size.toShort())
+		buf.put(sig)
 		broadcastFlood(buf.array(), bypassRateLimit = true)
 	}
 
@@ -1537,7 +1541,8 @@ class MeshService : Service()
 						val currentState = secureKeyStore.getRatchetState(senderUuid) ?: return@withLock
 						try
 						{
-							val (updatedState, decryptedText) = CryptoManager.ratchetDecrypt(currentState, ratchetPacket)
+							val aad = "$msgIdStr:$senderUuid:$myUUID".toByteArray(Charsets.UTF_8)
+							val (updatedState, decryptedText) = CryptoManager.ratchetDecrypt(currentState, ratchetPacket, aad)
 							synchronized(seenMessageIds) { seenMessageIds[msgIdStr] = true }
 							secureKeyStore.storeRatchetState(senderUuid, updatedState)
 							messageDao.insertMessage(
@@ -1569,27 +1574,45 @@ class MeshService : Service()
 			}
 
 			PayloadType.ChatAck -> {
-				val (msgUuid, senderUuid, targetUuid) = try
+				val parsed = try
 				{
-					if (innerBody.size < 20) return
+					if (innerBody.size < 22) return
 					val buf = ByteBuffer.wrap(innerBody)
 					val id = UUID(buf.long, buf.long)
 					val senderLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < senderLen + 2) return
+					if (buf.remaining() < senderLen + 4) return
 					val sender = ByteArray(senderLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 					val targetLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < targetLen) return
+					if (buf.remaining() < targetLen + 2) return
 					val target = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
-					Triple(id, sender, target)
+					val sigLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < sigLen) return
+					val sig = ByteArray(sigLen).also { buf.get(it) }
+					arrayOf(id, sender, target, sig)
 				}
 				catch (_: BufferUnderflowException)
 				{
 					Log.w("MeshService", "Malformed ChatAck dropped")
 					return
 				}
+				val msgUuid = parsed[0] as UUID
+				val senderUuid = parsed[1] as String
+				val targetUuid = parsed[2] as String
+				val sigBytes = parsed[3] as ByteArray
 				if (targetUuid == myUUID)
 				{
 					serviceScope.launch {
+						val senderNode = nodeDao.getNodeById(senderUuid)
+						val isTrusted = senderNode?.trustStatus == "VerifiedSAS" || senderNode?.trustStatus == "VerifiedMutual"
+						val pubKeyB64 = senderNode?.publicKey
+						if (!isTrusted || pubKeyB64 == null) return@launch
+						val pubKeyBytes = runCatching { Base64.decode(pubKeyB64, Base64.NO_WRAP) }.getOrNull() ?: return@launch
+						val signedData = "$msgUuid:$senderUuid:$myUUID".toByteArray(Charsets.UTF_8)
+						if (!CryptoManager.verifySignature(pubKeyBytes, signedData, sigBytes))
+						{
+							Log.w("MeshService", "Invalid ChatAck signature from $senderUuid")
+							return@launch
+						}
 						messageDao.updateMessageStatus(msgUuid.toString(), senderUuid, "DELIVERED")
 					}
 					Log.d("MeshService", "Received delivery ACK from $senderUuid for $msgUuid")
