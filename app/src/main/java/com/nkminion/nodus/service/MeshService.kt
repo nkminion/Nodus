@@ -71,6 +71,8 @@ class MeshService : Service()
 		private const val MAX_TTL: Byte = 4
 		private const val MAX_SEEN_IDS = 1000
 		private const val RATE_LIMIT_MS = 500L
+		private const val CHAT_BURST_LIMIT = 10
+		private const val CHAT_BURST_WINDOW_MS = 1000L
 		private const val BEACON_INTERVAL_MS = 15000L
 		private const val STALE_PEER_TIMEOUT_MS = 40000L
 	}
@@ -136,7 +138,8 @@ class MeshService : Service()
 		}
 	}
 
-	private val lastInboundFloodTime = ConcurrentHashMap<String, Long>()
+	private val lastInboundBeaconTime = ConcurrentHashMap<String, Long>()
+	private val inboundChatTimestamps = ConcurrentHashMap<String, ArrayDeque<Long>>()
 	private val lastOutboundFloodTime = AtomicLong(0L)
 
 	@Volatile
@@ -245,7 +248,8 @@ class MeshService : Service()
 			pendingAuthChallenges.remove(endpointId)
 			localKeyPairs.remove(endpointId)
 			sentIdentities.remove(endpointId)
-			lastInboundFloodTime.remove(endpointId)
+			lastInboundBeaconTime.remove(endpointId)
+			inboundChatTimestamps.remove(endpointId)
 			val uuid = connectedEndpoints.remove(endpointId) ?: discoveredEndpoints.remove(endpointId)
 			discoveredEndpoints.remove(endpointId)
 			uuid?.let { uuid ->
@@ -991,7 +995,9 @@ class MeshService : Service()
 					}
 					isStale
 				}
-				val hasVerifiedNeighbor = connectedEndpoints.values.any { it in verifiedNodes }
+				val hasVerifiedNeighbor = connectedEndpoints.any { (epId, uuid) ->
+					epId in authenticatedEndpoints && uuid in verifiedNodes
+				}
 				if (hasVerifiedNeighbor)
 				{
 					val timestamp = System.currentTimeMillis()
@@ -1070,17 +1076,27 @@ class MeshService : Service()
 		if (alreadySeen) return
 
 		val innerPayload = ByteArray(buffer.remaining()).also { buffer.get(it) }
-		val innerType = innerPayload.firstOrNull()?.let { PayloadType.fromByte(it) }
+		val innerType = innerPayload.firstOrNull()?.let { PayloadType.fromByte(it) } ?: return
 
-		if (innerType != PayloadType.MutualVerifyRequest &&
-			innerType != PayloadType.MutualVerifyResponse &&
-			innerType != PayloadType.MultiHopKeyExchange &&
-			innerType != PayloadType.ChatAck
-		)
+		val now = System.currentTimeMillis()
+		when (innerType)
 		{
-			val now = System.currentTimeMillis()
-			if (now - (lastInboundFloodTime[fromEndpointId] ?: 0L) < RATE_LIMIT_MS) return
-			lastInboundFloodTime[fromEndpointId] = now
+			PayloadType.PresenceBeacon -> {
+				if (now - (lastInboundBeaconTime[fromEndpointId] ?: 0L) < RATE_LIMIT_MS) return
+				lastInboundBeaconTime[fromEndpointId] = now
+			}
+			PayloadType.ChatMessage -> {
+				val window = inboundChatTimestamps.computeIfAbsent(fromEndpointId) { ArrayDeque() }
+				synchronized(window) {
+					while (window.isNotEmpty() && now - window.first() > CHAT_BURST_WINDOW_MS)
+					{
+						window.removeFirst()
+					}
+					if (window.size >= CHAT_BURST_LIMIT) return
+					window.addLast(now)
+				}
+			}
+			else -> Unit
 		}
 
 		synchronized(seenPacketIds) {
