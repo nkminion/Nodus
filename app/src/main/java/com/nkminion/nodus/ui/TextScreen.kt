@@ -30,6 +30,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -125,6 +126,7 @@ fun MessageInputBar(
 	peerName: String,
 	onValueChange: (String) -> Unit,
 	onSendClick: () -> Unit,
+	isSending: Boolean = false,
 	modifier: Modifier = Modifier
 ) {
 	Surface(
@@ -158,12 +160,12 @@ fun MessageInputBar(
 			)
 			IconButton(
 				onClick = onSendClick,
-				enabled = text.isNotBlank()
+				enabled = text.isNotBlank() && !isSending
 			) {
 				Icon(
 					painter = painterResource(id = R.drawable.send_48px),
 					contentDescription = "Send Message",
-					tint = if (text.isNotBlank())
+					tint = if (text.isNotBlank() && !isSending)
 						MaterialTheme.colorScheme.secondary
 					else
 						MaterialTheme.colorScheme.outline
@@ -210,7 +212,8 @@ fun TextScreenContent(
 	val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 	val reversedMessages = remember(messages) { messages.asReversed() }
 
-	var inputText by remember { mutableStateOf("") }
+	var inputText by rememberSaveable { mutableStateOf("") }
+	var isSending by remember { mutableStateOf(false) }
 	val circleColor = when {
 		!activePeer.isVerified || activePeer.hops > 4 -> Color(0xFFFF0000)
 		activePeer.hops > 1 -> Color(0xFFFFAE00)
@@ -266,14 +269,18 @@ fun TextScreenContent(
 			MessageInputBar(
 				text = inputText,
 				peerName = activePeer.displayName,
+				isSending = isSending,
 				onValueChange = { inputText = it },
 				onSendClick = {
+					if (isSending) return@MessageInputBar
+					isSending = true
 					MeshService.instance?.sendEncryptedMessage(activePeer.uuid, inputText) { msgId ->
+						isSending = false
 						if (msgId != null)
 						{
 							inputText = ""
 						}
-					}
+					} ?: run { isSending = false }
 				}
 			)
 		}

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonColors
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -24,7 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,7 +35,7 @@ import com.nkminion.nodus.ui.theme.NodusTheme
 @Composable
 fun LoginScreenContent(onSubmit: (String) -> Unit)
 {
-	var textVal by remember { mutableStateOf("") }
+	var textVal by rememberSaveable { mutableStateOf("") }
 	val customRipple = RippleConfiguration(color = MaterialTheme.colorScheme.secondary)
 	Scaffold(
 		topBar = {
@@ -68,7 +67,7 @@ fun LoginScreenContent(onSubmit: (String) -> Unit)
 				shape = RoundedCornerShape(28.dp),
 				value = textVal,
 				onValueChange = { newText: String ->
-					textVal = newText
+					if (newText.length <= 64) textVal = newText
 				},
 				placeholder = {Text("Display Name")},
 				label = {Text("Display Name")},

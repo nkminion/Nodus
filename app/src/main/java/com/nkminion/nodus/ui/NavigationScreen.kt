@@ -8,10 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,7 +19,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardColors
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RippleConfiguration
@@ -41,18 +38,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.nkminion.nodus.data.Peer
 import com.nkminion.nodus.data.PeerRepository
 import com.nkminion.nodus.database.NodusDatabase
@@ -127,9 +122,9 @@ fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
 		onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
 	}
 	val snackbarHostState = remember { SnackbarHostState() }
-	var selectedTab by remember { mutableIntStateOf(0) }
+	var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
-	var selectedUnverifiedPair by remember { mutableStateOf<Peer?>(null) }
+	var selectedUnverifiedPeerUuid by rememberSaveable { mutableStateOf<String?>(null) }
 	val customRipple = RippleConfiguration(color = MaterialTheme.colorScheme.secondary)
 
 	val peers by PeerRepository.peers.collectAsState()
@@ -163,6 +158,16 @@ fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
 		}
 	}
 	val displayedPeers = if (selectedTab == 0) peers else historyPeers
+	val selectedUnverifiedPair = selectedUnverifiedPeerUuid?.let { uuid ->
+		displayedPeers.firstOrNull { it.uuid == uuid && !it.isVerified }
+	}
+
+	LaunchedEffect(selectedUnverifiedPeerUuid, selectedUnverifiedPair) {
+		if (selectedUnverifiedPeerUuid != null && selectedUnverifiedPair == null)
+		{
+			selectedUnverifiedPeerUuid = null
+		}
+	}
 
 	Scaffold(
 		snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
@@ -243,7 +248,7 @@ fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
 						}
 						else
 						{
-							selectedUnverifiedPair = peer
+							selectedUnverifiedPeerUuid = peer.uuid
 						}
 					}
 				)
@@ -255,7 +260,7 @@ fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
 		AlertDialog(
 			containerColor = MaterialTheme.colorScheme.primaryContainer,
 			onDismissRequest = {
-				selectedUnverifiedPair = null
+				selectedUnverifiedPeerUuid = null
 			},
 			title = {
 				Text("Verification Required")
@@ -267,7 +272,7 @@ fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
 				TextButton(
 					onClick = {
 						MeshService.instance?.verifyPeer(peer.uuid)
-						selectedUnverifiedPair = null
+						selectedUnverifiedPeerUuid = null
 					}
 				) {
 					Text(
@@ -279,7 +284,7 @@ fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
 			dismissButton = {
 				TextButton(
 					onClick = {
-						selectedUnverifiedPair = null
+						selectedUnverifiedPeerUuid = null
 					}
 				) {
 					Text(
