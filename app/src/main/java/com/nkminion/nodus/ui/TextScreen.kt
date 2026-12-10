@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -25,9 +24,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -269,10 +268,11 @@ fun TextScreenContent(
 				peerName = activePeer.displayName,
 				onValueChange = { inputText = it },
 				onSendClick = {
-					val msgId = MeshService.instance?.sendEncryptedMessage(activePeer.uuid, inputText)
-					if (msgId != null)
-					{
-						inputText = ""
+					MeshService.instance?.sendEncryptedMessage(activePeer.uuid, inputText) { msgId ->
+						if (msgId != null)
+						{
+							inputText = ""
+						}
 					}
 				}
 			)

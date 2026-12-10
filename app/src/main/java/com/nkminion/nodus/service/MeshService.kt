@@ -45,6 +45,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.nio.BufferUnderflowException
 import java.nio.ByteBuffer
 import java.security.KeyPair
@@ -97,6 +100,8 @@ class MeshService : Service()
 	private val pendingMutualVerifications = ConcurrentHashMap<String, Job>()
 	private val confirmedSasPeers = ConcurrentHashMap.newKeySet<String>()
 	private val pendingPeerIdentities = ConcurrentHashMap<String, Pair<String, String>>()
+	private val ratchetLocks = ConcurrentHashMap<String, Mutex>()
+	private fun ratchetLockFor(peerUuid: String): Mutex = ratchetLocks.computeIfAbsent(peerUuid) { Mutex() }
 
 	@Volatile
 	private var verifiedNodes: Set<String> = emptySet()
@@ -593,8 +598,10 @@ class MeshService : Service()
 	private fun completeSasVerification(peerUuid: String, endpointId: String, peerName: String, publicKeyBase64: String)
 	{
 		pendingPeerIdentities.remove(peerUuid)
-		initialiseRatchetIfNeeded(peerUuid, endpointId)
 		serviceScope.launch {
+			ratchetLockFor(peerUuid).withLock {
+				initialiseRatchetIfNeeded(peerUuid, endpointId)
+			}
 			nodeDao.insertNode(
 				NodeEntity(
 					peerUuid,
@@ -663,44 +670,54 @@ class MeshService : Service()
 		broadcastFlood(buf.array(), bypassRateLimit = true)
 	}
 
-	fun sendEncryptedMessage(targetUuid: String, plaintext: String): String?
+	fun sendEncryptedMessage(targetUuid: String, plaintext: String, onResult: (String?) -> Unit = {})
 	{
 		val trimmed = plaintext.trim()
-		if (trimmed.isEmpty() || trimmed.length > CryptoManager.CHAR_LIMIT) return null
-		val state = secureKeyStore.getRatchetState(targetUuid)
-		if (state == null)
+		if (trimmed.isEmpty() || trimmed.length > CryptoManager.CHAR_LIMIT)
 		{
-			serviceScope.launch {
-				val node = nodeDao.getNodeById(targetUuid)
-				if (node?.trustStatus == "VerifiedMutual")
-				{
-					initiateMultiHopKeyExchange(targetUuid)
-				}
-			}
-			return null
+			onResult(null)
+			return
 		}
 
-		val msgUuid = UUID.randomUUID()
-		val msgId = msgUuid.toString()
-		val (updatedState, ratchetCiphertext) = CryptoManager.ratchetEncrypt(state, trimmed)
-		val senderBytes = myUUID.toByteArray(Charsets.UTF_8)
-		val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
+		serviceScope.launch {
+			val sentMsgId = ratchetLockFor(targetUuid).withLock {
+				val state = secureKeyStore.getRatchetState(targetUuid)
+				if (state == null)
+				{
+					val node = nodeDao.getNodeById(targetUuid)
+					if (node?.trustStatus == "VerifiedMutual")
+					{
+						initiateMultiHopKeyExchange(targetUuid)
+					}
+					return@withLock null
+				}
 
-		val buf = ByteBuffer.allocate(1 + 16 + 2 + senderBytes.size + 2 + targetBytes.size + ratchetCiphertext.size)
-		buf.put(PayloadType.ChatMessage.code)
-		buf.putLong(msgUuid.mostSignificantBits)
-		buf.putLong(msgUuid.leastSignificantBits)
-		buf.putShort(senderBytes.size.toShort())
-		buf.put(senderBytes)
-		buf.putShort(targetBytes.size.toShort())
-		buf.put(targetBytes)
-		buf.put(ratchetCiphertext)
+				if (connectedEndpoints.values.none { it in verifiedNodes }) return@withLock null
 
-		val sent = broadcastFlood(buf.array())
-		if (sent)
-		{
-			secureKeyStore.storeRatchetState(targetUuid, updatedState)
-			serviceScope.launch {
+				val now = System.currentTimeMillis()
+				val prev = lastOutboundFloodTime.get()
+				if (now - prev < RATE_LIMIT_MS || !lastOutboundFloodTime.compareAndSet(prev, now))
+				{
+					return@withLock null
+				}
+
+				val msgUuid = UUID.randomUUID()
+				val msgId = msgUuid.toString()
+				val (updatedState, ratchetCiphertext) = CryptoManager.ratchetEncrypt(state, trimmed)
+				val senderBytes = myUUID.toByteArray(Charsets.UTF_8)
+				val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
+
+				val buf = ByteBuffer.allocate(1 + 16 + 2 + senderBytes.size + 2 + targetBytes.size + ratchetCiphertext.size)
+				buf.put(PayloadType.ChatMessage.code)
+				buf.putLong(msgUuid.mostSignificantBits)
+				buf.putLong(msgUuid.leastSignificantBits)
+				buf.putShort(senderBytes.size.toShort())
+				buf.put(senderBytes)
+				buf.putShort(targetBytes.size.toShort())
+				buf.put(targetBytes)
+				buf.put(ratchetCiphertext)
+
+				secureKeyStore.storeRatchetState(targetUuid, updatedState)
 				messageDao.insertMessage(
 					MessageEntity(
 						msgId,
@@ -711,10 +728,13 @@ class MeshService : Service()
 						"SENT"
 					)
 				)
+				broadcastFlood(buf.array(), bypassRateLimit = true)
+				msgId
 			}
-			return msgId
+			withContext(Dispatchers.Main) {
+				onResult(sentMsgId)
+			}
 		}
-		return null
 	}
 
 	private fun sendChatAck(targetUuid: String, msgUuid: UUID)
@@ -1165,70 +1185,90 @@ class MeshService : Service()
 						initiateMultiHopKeyExchange(senderUuid, isReply = true)
 					}
 
-					if (secureKeyStore.getRatchetState(senderUuid) == null)
-					{
-						val sharedSecret = CryptoManager.deriveSharedSecret(myKeyPair.private, peerEphPub)
-						val state = CryptoManager.initRatchetSymmetric(
-							sharedSecret = sharedSecret,
-							myInitialEcdhKeyPair = myKeyPair,
-							peerInitialEcdhPub = peerEphPub,
-							isLexicographicallySmaller = myUUID < senderUuid
-						)
-						secureKeyStore.storeRatchetState(senderUuid, state)
-						multiHopLocalKeyPairs.remove(senderUuid)
-						Log.d("MeshService", "Initialized multi-hop ratchet state with $senderUuid")
+					ratchetLockFor(senderUuid).withLock {
+						if (secureKeyStore.getRatchetState(senderUuid) == null)
+						{
+							val sharedSecret = try
+							{
+								CryptoManager.deriveSharedSecret(myKeyPair.private, peerEphPub)
+							}
+							catch (e: Exception)
+							{
+								Log.w("MeshService", "Invalid MultiHopKeyExchange key from $senderUuid: ${e.message}")
+								return@withLock
+							}
+							val state = CryptoManager.initRatchetSymmetric(
+								sharedSecret = sharedSecret,
+								myInitialEcdhKeyPair = myKeyPair,
+								peerInitialEcdhPub = peerEphPub,
+								isLexicographicallySmaller = myUUID < senderUuid
+							)
+							secureKeyStore.storeRatchetState(senderUuid, state)
+							multiHopLocalKeyPairs.remove(senderUuid)
+							Log.d("MeshService", "Initialized multi-hop ratchet state with $senderUuid")
+						}
 					}
 				}
 			}
 
 			PayloadType.ChatMessage -> {
-				if (innerBody.size < 20) return
-				val buf = ByteBuffer.wrap(innerBody)
-
-				val msgUuid = UUID(buf.long, buf.long)
-				val msgIdStr = msgUuid.toString()
-				synchronized(seenMessageIds)
+				val (msgUuid, senderUuid, ratchetPacket) = try
 				{
-					if (seenMessageIds.containsKey(msgIdStr)) return
-					seenMessageIds[msgIdStr] = true
+					if (innerBody.size < 20) return
+					val buf = ByteBuffer.wrap(innerBody)
+					val id = UUID(buf.long, buf.long)
+					val senderLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < senderLen + 2) return
+					val sender = ByteArray(senderLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+					val targetLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < targetLen) return
+					val target = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+					if (target != myUUID) return
+					Triple(id, sender, ByteArray(buf.remaining()).also { buf.get(it) })
+				}
+				catch (_: BufferUnderflowException)
+				{
+					Log.w("MeshService", "Malformed ChatMessage dropped")
+					return
 				}
 
-				val senderLen = buf.short.toInt() and 0xFFFF
-				val senderUuid = ByteArray(senderLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+				val msgIdStr = msgUuid.toString()
+				serviceScope.launch {
+					ratchetLockFor(senderUuid).withLock {
+						val alreadySeen = synchronized(seenMessageIds) { seenMessageIds.containsKey(msgIdStr) }
+						if (alreadySeen) return@withLock
 
-				val targetLen = buf.short.toInt() and 0xFFFF
-				val targetUuid = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
-				if (targetUuid != myUUID) return
-
-				val ratchetPacket = ByteArray(buf.remaining()).also { buf.get(it) }
-				val currentState = secureKeyStore.getRatchetState(senderUuid) ?: return
-
-				try {
-					val (updatedState, decryptedText) = CryptoManager.ratchetDecrypt(currentState, ratchetPacket)
-					secureKeyStore.storeRatchetState(senderUuid, updatedState)
-					serviceScope.launch {
-						messageDao.insertMessage(
-							MessageEntity(
-								msgUuid.toString(),
-								senderUuid,
-								myUUID,
-								decryptedText,
-								System.currentTimeMillis(),
-								"DELIVERED"
-							)
-						)
-						if (PeerRepository.activeChatPeerUuid != senderUuid)
+						val currentState = secureKeyStore.getRatchetState(senderUuid) ?: return@withLock
+						try
 						{
-							val senderName = PeerRepository.peers.value.firstOrNull { it.uuid == senderUuid }
-								?.displayName?.takeUnless { it.startsWith("Node-") }
-								?: nodeDao.getNodeById(senderUuid)?.displayName
-								?: "Node-${senderUuid.take(5)}"
-							showIncomingMessageNotification(senderUuid, senderName, decryptedText)
+							val (updatedState, decryptedText) = CryptoManager.ratchetDecrypt(currentState, ratchetPacket)
+							synchronized(seenMessageIds) { seenMessageIds[msgIdStr] = true }
+							secureKeyStore.storeRatchetState(senderUuid, updatedState)
+							messageDao.insertMessage(
+								MessageEntity(
+									msgIdStr,
+									senderUuid,
+									myUUID,
+									decryptedText,
+									System.currentTimeMillis(),
+									"DELIVERED"
+								)
+							)
+							if (PeerRepository.activeChatPeerUuid != senderUuid)
+							{
+								val senderName = PeerRepository.peers.value.firstOrNull { it.uuid == senderUuid }
+									?.displayName?.takeUnless { it.startsWith("Node-") }
+									?: nodeDao.getNodeById(senderUuid)?.displayName
+									?: "Node-${senderUuid.take(5)}"
+									showIncomingMessageNotification(senderUuid, senderName, decryptedText)
+							}
+							sendChatAck(senderUuid, msgUuid)
+						}
+						catch (e: Exception)
+						{
+							Log.e("MeshService", "Ratchet decryption failed from $senderUuid: ${e.message}")
 						}
 					}
-					sendChatAck(senderUuid, msgUuid)
-				} catch (e: Exception) {
-					Log.e("MeshService", "Ratchet decryption failed from $senderUuid: ${e.message}")
 				}
 			}
 
