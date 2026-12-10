@@ -1196,7 +1196,8 @@ class MeshService : Service()
 				val rawName = parsed[2] as String
 				val beaconName = rawName.ifBlank { null }
 				val sigBytes = parsed[3] as ByteArray
-				if (senderUuid == myUUID) return
+				if (senderUuid == myUUID || runCatching { UUID.fromString(senderUuid) }.isFailure) return
+				if (senderUuid in connectedEndpoints.values || senderUuid in discoveredEndpoints.values) return
 
 				serviceScope.launch {
 					val savedNode = nodeDao.getNodeById(senderUuid)
@@ -1527,6 +1528,7 @@ class MeshService : Service()
 				}
 
 				val msgIdStr = msgUuid.toString()
+				if (senderUuid !in verifiedNodes || runCatching { UUID.fromString(senderUuid) }.isFailure) return
 				serviceScope.launch {
 					ratchetLockFor(senderUuid).withLock {
 						val alreadySeen = synchronized(seenMessageIds) { seenMessageIds.containsKey(msgIdStr) }
