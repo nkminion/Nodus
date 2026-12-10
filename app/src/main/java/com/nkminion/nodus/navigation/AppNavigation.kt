@@ -1,12 +1,27 @@
 package com.nkminion.nodus.navigation
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -34,15 +49,16 @@ fun AppNavigation(
 	val context = LocalContext.current
 	val db = remember { NodusDatabase.getDBInstance(context) }
 	val navController = rememberNavController()
+	val peers by PeerRepository.peers.collectAsState()
+	val activeSas by PeerRepository.activeSasVerification.collectAsState()
 
 	LaunchedEffect(pendingChatPeerUuid) {
-		val targetUuid = pendingChatPeerUuid
-		if (!targetUuid.isNullOrBlank())
+		if (!pendingChatPeerUuid.isNullOrBlank())
 		{
-			val isValidUuid = runCatching { UUID.fromString(targetUuid) }.isSuccess
+			val isValidUuid = runCatching { UUID.fromString(pendingChatPeerUuid) }.isSuccess
 			if (isValidUuid)
 			{
-				navController.navigate("TextScreen/$targetUuid") {
+				navController.navigate("TextScreen/$pendingChatPeerUuid") {
 					launchSingleTop = true
 				}
 			}
@@ -90,5 +106,68 @@ fun AppNavigation(
 				onBackClick = { navController.popBackStack() }
 			)
 		}
+	}
+
+	activeSas?.let { sasState ->
+		val sasPeerName = peers.firstOrNull { it.uuid == sasState.peerUuid }?.displayName
+		AlertDialog(
+			containerColor = MaterialTheme.colorScheme.primaryContainer,
+			onDismissRequest = {
+				MeshService.instance?.rejectSasVerification(sasState.peerUuid)
+			},
+			title = { Text("Compare Security Code") },
+			text = {
+				Column(
+					horizontalAlignment = Alignment.CenterHorizontally,
+					modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+				) {
+					if (sasPeerName != null)
+					{
+						Text(
+							text = sasPeerName,
+							style = MaterialTheme.typography.titleMedium,
+							color = MaterialTheme.colorScheme.onSurface
+						)
+					}
+					Text(
+						text = sasState.peerUuid,
+						style = MaterialTheme.typography.bodySmall,
+						color = MaterialTheme.colorScheme.onSurfaceVariant
+					)
+					Spacer(modifier = Modifier.height(12.dp))
+					Text(
+						text = "Verify that this number matches the number on the other screen:",
+						style = MaterialTheme.typography.bodyMedium
+					)
+					Spacer(modifier = Modifier.height(16.dp))
+					Text(
+						text = sasState.sasCode,
+						fontSize = 32.sp,
+						fontWeight = FontWeight.Bold,
+						fontFamily = FontFamily.Monospace,
+						letterSpacing = 4.sp,
+						color = MaterialTheme.colorScheme.primary
+					)
+				}
+			},
+			confirmButton = {
+				TextButton(
+					onClick = {
+						MeshService.instance?.confirmSasVerification(sasState.peerUuid)
+					}
+				) {
+					Text("Matches", color = MaterialTheme.colorScheme.onSurface)
+				}
+			},
+			dismissButton = {
+				TextButton(
+					onClick = {
+						MeshService.instance?.rejectSasVerification(sasState.peerUuid)
+					}
+				) {
+					Text("Mismatch / Cancel", color = MaterialTheme.colorScheme.error)
+				}
+			}
+		)
 	}
 }

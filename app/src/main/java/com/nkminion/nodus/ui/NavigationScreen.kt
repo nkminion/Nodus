@@ -137,7 +137,6 @@ fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
 	val messagedPeerIdsFlow = remember(db, myUuid) { db.messageDao().getMessagedPeerIds(myUuid) }
 	val savedNodes by savedNodesFlow.collectAsState(initial = emptyList())
 	val messagedPeerIds by messagedPeerIdsFlow.collectAsState(initial = emptyList())
-	val activeSas by PeerRepository.activeSasVerification.collectAsState()
 
 	LaunchedEffect(Unit) {
 		PeerRepository.mutualVerificationEvents.collect { message ->
@@ -287,69 +286,6 @@ fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
 						text = "Cancel",
 						color = MaterialTheme.colorScheme.onSurface
 					)
-				}
-			}
-		)
-	}
-
-	activeSas?.let { sasState ->
-		val sasPeerName = peers.firstOrNull { it.uuid == sasState.peerUuid }?.displayName
-		AlertDialog(
-			containerColor = MaterialTheme.colorScheme.primaryContainer,
-			onDismissRequest = {
-				MeshService.instance?.rejectSasVerification(sasState.peerUuid)
-			},
-			title = { Text("Compare Security Code") },
-			text = {
-				Column(
-					horizontalAlignment = Alignment.CenterHorizontally,
-					modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
-				) {
-					if (sasPeerName != null)
-					{
-						Text(
-							text = sasPeerName,
-							style = MaterialTheme.typography.titleMedium,
-							color = MaterialTheme.colorScheme.onSurface
-						)
-					}
-					Text(
-						text = sasState.peerUuid,
-						style = MaterialTheme.typography.bodySmall,
-						color = MaterialTheme.colorScheme.onSurfaceVariant
-					)
-					Spacer(modifier = Modifier.height(12.dp))
-					Text(
-						text = "Verify that this number matches the number on the other screen:",
-						style = MaterialTheme.typography.bodyMedium
-					)
-					Spacer(modifier = Modifier.height(16.dp))
-					Text(
-						text = sasState.sasCode,
-						fontSize = 32.sp,
-						fontWeight = FontWeight.Bold,
-						fontFamily = FontFamily.Monospace,
-						letterSpacing = 4.sp,
-						color = MaterialTheme.colorScheme.primary
-					)
-				}
-			},
-			confirmButton = {
-				TextButton(
-					onClick = {
-						MeshService.instance?.confirmSasVerification(sasState.peerUuid)
-					}
-				) {
-					Text("Matches", color = MaterialTheme.colorScheme.onSurface)
-				}
-			},
-			dismissButton = {
-				TextButton(
-					onClick = {
-						MeshService.instance?.rejectSasVerification(sasState.peerUuid)
-					}
-				) {
-					Text("Mismatch / Cancel", color = MaterialTheme.colorScheme.error)
 				}
 			}
 		)
