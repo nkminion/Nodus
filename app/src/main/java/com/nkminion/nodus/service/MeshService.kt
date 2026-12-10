@@ -312,49 +312,65 @@ class MeshService : Service()
 						Log.w("MeshService", "Invalid KeyExchange identity signature from $peerUUID")
 						return
 					}
-					confirmedSasPeers.remove(peerUUID)
-					pendingPeerIdentities.remove(peerUUID)
-					pendingPeerIdentityKeys.remove(peerUUID)
-					sentIdentities.remove(endpointId)
+					serviceScope.launch {
+						val existingNode = nodeDao.getNodeById(peerUUID)
+						val alreadyVerified = existingNode?.trustStatus == "VerifiedSAS" || existingNode?.trustStatus == "VerifiedMutual"
+						if (alreadyVerified)
+						{
+							Log.w("MeshService", "Rejected KeyExchange for already verified peer $peerUUID")
+							return@launch
+						}
+						if (!isReply && PeerRepository.activeSasVerification.value != null)
+						{
+							Log.w("MeshService", "Ignored unsolicited KeyExchange while SAS dialog is active")
+							return@launch
+						}
 
-					val myKeyPair = if (!isReply) {
-						val freshPair = CryptoManager.generateEcKeyPair()
-						localKeyPairs[endpointId] = freshPair
-						val responsePacket = buildKeyExchangePacket(
-							isReply = true,
-							peerUuid = peerUUID,
-							ephPubBytes = freshPair.public.encoded
+						confirmedSasPeers.remove(peerUUID)
+						pendingPeerIdentities.remove(peerUUID)
+						pendingPeerIdentityKeys.remove(peerUUID)
+						sentIdentities.remove(endpointId)
+
+						val myKeyPair = if (!isReply) {
+							val freshPair = CryptoManager.generateEcKeyPair()
+							localKeyPairs[endpointId] = freshPair
+							val responsePacket = buildKeyExchangePacket(
+								isReply = true,
+								peerUuid = peerUUID,
+								ephPubBytes = freshPair.public.encoded
+							)
+							connectionsClient.sendPayload(endpointId, Payload.fromBytes(responsePacket))
+							freshPair
+						}
+						else
+						{
+							localKeyPairs[endpointId] ?: return@launch
+						}
+
+						val sessionKey = try
+						{
+							CryptoManager.deriveSharedSecret(myKeyPair.private, peerPubBytes)
+						}
+						catch (e: Exception)
+						{
+							Log.w("MeshService", "Invalid KeyExchange public key from $peerUUID: ${e.message}")
+							return@launch
+						}
+						activeSessionKeys[peerUUID] = sessionKey
+						pendingPeerIdentityKeys[peerUUID] = peerIdPubBytes
+
+						val sasCode = CryptoManager.generateSasCode(
+							myPubKey = myKeyPair.public.encoded,
+							peerPubKey = peerPubBytes,
+							myIdentityPub = secureKeyStore.getMyIdentityPublicKeyBytes(),
+							peerIdentityPub = peerIdPubBytes,
+							sharedSecret = sessionKey
 						)
-						connectionsClient.sendPayload(endpointId, Payload.fromBytes(responsePacket))
-						freshPair
+
+						peerEcdhPublicKeys[peerUUID] = peerPubBytes
+						PeerRepository.showSASVerification(peerUUID, endpointId, sasCode)
+						Log.d("MeshService", "SAS generated for $peerUUID")
 					}
-					else
-					{
-						localKeyPairs[endpointId] ?: return
-					}
-
-					val sessionKey = try {
-						CryptoManager.deriveSharedSecret(myKeyPair.private, peerPubBytes)
-					} catch (e: Exception) {
-						Log.w("MeshService", "Invalid KeyExchange public key from $peerUUID: ${e.message}")
-						return
-					}
-					activeSessionKeys[peerUUID] = sessionKey
-					pendingPeerIdentityKeys[peerUUID] = peerIdPubBytes
-
-					val sasCode = CryptoManager.generateSasCode(
-						myPubKey = myKeyPair.public.encoded,
-						peerPubKey = peerPubBytes,
-						myIdentityPub = secureKeyStore.getMyIdentityPublicKeyBytes(),
-						peerIdentityPub = peerIdPubBytes,
-						sharedSecret = sessionKey
-					)
-
-					peerEcdhPublicKeys[peerUUID] = peerPubBytes
-
-					PeerRepository.showSASVerification(peerUUID, endpointId, sasCode)
-
-					Log.d("MeshService", "SAS generated for $peerUUID: $sasCode")
 				}
 				PayloadType.ChatAck -> {
 					Log.d("MeshService", "Received ACK from $endpointId")
@@ -423,11 +439,6 @@ class MeshService : Service()
 					{
 						Log.w("MeshService", "IdentityAnnounce key mismatch for $peerUUID")
 						return
-					}
-
-					PeerRepository.updatePeerDisplayName(peerUUID, peerName)
-					serviceScope.launch {
-						nodeDao.updateDisplayName(peerUUID, peerName)
 					}
 
 					val publicKeyBase64 = Base64.encodeToString(
@@ -768,6 +779,7 @@ class MeshService : Service()
 				)
 			)
 		}
+		PeerRepository.updatePeerDisplayName(peerUuid, peerName)
 		PeerRepository.setPeerVerified(peerUuid, true)
 	}
 
