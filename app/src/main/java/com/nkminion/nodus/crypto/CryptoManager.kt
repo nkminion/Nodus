@@ -70,8 +70,8 @@ data class RatchetState(
 
 object CryptoManager
 {
-	private const val MAX_SKIP = 50
-	private const val MAX_SKIPPED_KEYS = 200
+	private const val MAX_SKIP = 250
+	private const val MAX_SKIPPED_KEYS = 500
 	const val CHAR_LIMIT = 256
 	private fun compareByteArrays(a: ByteArray, b: ByteArray): Int
 	{

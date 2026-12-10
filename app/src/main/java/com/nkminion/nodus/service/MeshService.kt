@@ -910,7 +910,7 @@ class MeshService : Service()
 				if (state == null)
 				{
 					val node = nodeDao.getNodeById(targetUuid)
-					if (node?.trustStatus == "VerifiedMutual")
+					if (node?.trustStatus == "VerifiedMutual" || node?.trustStatus == "VerifiedSAS")
 					{
 						initiateMultiHopKeyExchange(targetUuid)
 					}
