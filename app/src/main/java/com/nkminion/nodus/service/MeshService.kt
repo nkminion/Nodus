@@ -267,7 +267,12 @@ class MeshService : Service()
 						localKeyPairs[endpointId] ?: return
 					}
 
-					val sessionKey = CryptoManager.deriveSharedSecret(myKeyPair.private, peerPubBytes)
+					val sessionKey = try {
+						CryptoManager.deriveSharedSecret(myKeyPair.private, peerPubBytes)
+					} catch (e: Exception) {
+						Log.w("MeshService", "Invalid KeyExchange public key from $peerUUID: ${e.message}")
+						return
+					}
 					activeSessionKeys[peerUUID] = sessionKey
 
 					val sasCode = CryptoManager.generateSasCode(
@@ -925,13 +930,23 @@ class MeshService : Service()
 			}
 
 			PayloadType.MutualVerifyRequest -> {
-				if (innerBody.size < 4) return
-				val buf = ByteBuffer.wrap(innerBody)
-				val reqLen = buf.short.toInt() and 0xFFFF
-				val requesterUuid = ByteArray(reqLen).also { buf.get(it) }.toString(Charsets.UTF_8)
-				val targetLen = buf.short.toInt() and 0xFFFF
-				val targetUuid = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
-
+				val (requesterUuid, targetUuid) = try
+				{
+					if (innerBody.size < 4) return
+					val buf = ByteBuffer.wrap(innerBody)
+					val reqLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < reqLen + 2) return
+					val req = ByteArray(reqLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+					val targetLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < targetLen) return
+					val target = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+					req to target
+				}
+				catch (_: BufferUnderflowException)
+				{
+					Log.w("MeshService", "Malformed MutualVerifyRequest dropped")
+					return
+				}
 				if (requesterUuid == myUUID || targetUuid == myUUID) return
 
 				serviceScope.launch {
@@ -1207,17 +1222,28 @@ class MeshService : Service()
 			}
 
 			PayloadType.ChatAck -> {
-				if (innerBody.size < 20) return
-				val buf = ByteBuffer.wrap(innerBody)
-				val msgUuid = UUID(buf.long, buf.long)
-				val senderLen = buf.short.toInt() and 0xFFFF
-				val senderUuid = ByteArray(senderLen).also { buf.get(it) }.toString(Charsets.UTF_8)
-				val targetLen = buf.short.toInt() and 0xFFFF
-				val targetUuid = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+				val (msgUuid, senderUuid, targetUuid) = try
+				{
+					if (innerBody.size < 20) return
+					val buf = ByteBuffer.wrap(innerBody)
+					val id = UUID(buf.long, buf.long)
+					val senderLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < senderLen + 2) return
+					val sender = ByteArray(senderLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+					val targetLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < targetLen) return
+					val target = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+					Triple(id, sender, target)
+				}
+				catch (_: BufferUnderflowException)
+				{
+					Log.w("MeshService", "Malformed ChatAck dropped")
+					return
+				}
 				if (targetUuid == myUUID)
 				{
 					serviceScope.launch {
-						messageDao.updateMessageStatus(msgUuid.toString(), "DELIVERED")
+						messageDao.updateMessageStatus(msgUuid.toString(), senderUuid, "DELIVERED")
 					}
 					Log.d("MeshService", "Received delivery ACK from $senderUuid for $msgUuid")
 				}

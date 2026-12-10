@@ -16,8 +16,8 @@ interface MessageDao
 	@Query("SELECT * FROM messages WHERE senderId = :peerId OR recipientId = :peerId ORDER BY timestamp ASC")
 	fun getMessagesForPeer(peerId: String): Flow<List<MessageEntity>>
 
-	@Query("UPDATE messages SET status = :status WHERE messageId = :messageId")
-	suspend fun updateMessageStatus(messageId: String, status: String)
+	@Query("UPDATE messages SET status = :status WHERE messageId = :messageId AND recipientId = :senderUuid")
+	suspend fun updateMessageStatus(messageId: String, senderUuid:String, status: String)
 
 	@Query("""
 		SELECT CASE WHEN senderId = :myUuid THEN recipientId ELSE senderId END AS peerId
