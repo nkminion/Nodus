@@ -99,6 +99,9 @@ class MeshService : Service()
 	private val connectedEndpoints = ConcurrentHashMap<String, String>()
 	private val authenticatedEndpoints = ConcurrentHashMap.newKeySet<String>()
 	private val pendingAuthChallenges = ConcurrentHashMap<String, ByteArray>()
+	private val authInProgress = ConcurrentHashMap.newKeySet<String>()
+	private val authTimeoutJobs = ConcurrentHashMap<String, Job>()
+	private val pendingFloodQueue = ConcurrentHashMap<String, MutableList<ByteArray>>()
 	private val pendingConnections = ConcurrentHashMap.newKeySet<String>()
 	private val peerLastSeen = ConcurrentHashMap<String, Long>()
 	private val localKeyPairs = ConcurrentHashMap<String, KeyPair>()
@@ -113,8 +116,7 @@ class MeshService : Service()
 	private val ratchetLocks = ConcurrentHashMap<String, Mutex>()
 	private fun ratchetLockFor(peerUuid: String): Mutex = ratchetLocks.computeIfAbsent(peerUuid) { Mutex() }
 
-	@Volatile
-	private var verifiedNodes: Set<String> = emptySet()
+	private val verifiedNodes = ConcurrentHashMap.newKeySet<String>()
 
 	@Volatile
 	private var isForegroundStarted: Boolean = false
@@ -154,6 +156,7 @@ class MeshService : Service()
 
 			serviceScope.launch {
 				val savedNode = nodeDao.getNodeById(peerUUID)
+				if (!discoveredEndpoints.containsKey(endpointId) && !connectedEndpoints.containsKey(endpointId)) return@launch
 				val isVerified = savedNode?.let {
 					it.trustStatus == "VerifiedSAS" || it.trustStatus == "VerifiedMutual"
 				} ?: false
@@ -193,7 +196,7 @@ class MeshService : Service()
 			Log.d("MeshService", "Endpoint lost: $endpointId")
 			pendingConnections.remove(endpointId)
 			discoveredEndpoints.remove(endpointId)?.let { uuid ->
-				if (!connectedEndpoints.containsKey(endpointId))
+				if (!connectedEndpoints.containsKey(endpointId) && !initiatingEndpoints.containsKey(endpointId))
 				{
 					peerLastSeen.remove(uuid)
 					PeerRepository.removePeerByUUID(uuid)
@@ -207,7 +210,9 @@ class MeshService : Service()
 		override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
 			val remoteUuid = info.endpointName
 			val isValidUuid = runCatching { UUID.fromString(remoteUuid) }.isSuccess
-			val hasDuplicateEndpoint = connectedEndpoints.any { (ep, uuid) -> ep != endpointId && uuid == remoteUuid }
+			val hasDuplicateEndpoint =
+				connectedEndpoints.any { (ep, uuid) -> ep != endpointId && uuid == remoteUuid && ep in authenticatedEndpoints } ||
+				initiatingEndpoints.any { (ep, uuid) -> ep != endpointId && uuid == remoteUuid }
 			if (!isValidUuid || remoteUuid == myUUID || hasDuplicateEndpoint)
 			{
 				Log.w("MeshService", "Rejected invalid or duplicate connection from $remoteUuid ($endpointId)")
@@ -226,9 +231,25 @@ class MeshService : Service()
 			if (result.status.isSuccess && remoteUuid != null)
 			{
 				connectedEndpoints[endpointId] = remoteUuid
-				if (remoteUuid in verifiedNodes)
-				{
-					sendAuthChallenge(endpointId)
+				serviceScope.launch {
+					val savedNode = nodeDao.getNodeById(remoteUuid)
+					val isVerified = savedNode?.trustStatus == "VerifiedSAS" || savedNode?.trustStatus == "VerifiedMutual"
+					if (connectedEndpoints[endpointId] != remoteUuid) return@launch
+					if (isVerified)
+					{
+						verifiedNodes.add(remoteUuid)
+						sendAuthChallenge(endpointId)
+					}
+					val existingName = savedNode?.displayName
+						?: PeerRepository.peers.value.firstOrNull { it.uuid == remoteUuid }?.displayName
+					PeerRepository.addOrUpdatePeer(
+						Peer(
+							displayName = existingName ?: "Node-${remoteUuid.take(5)}",
+							uuid = remoteUuid,
+							isVerified = isVerified,
+							hops = 1
+						)
+					)
 				}
 				Log.d("MeshService", "Connected successfully to: $endpointId")
 			}
@@ -246,6 +267,9 @@ class MeshService : Service()
 			initiatingEndpoints.remove(endpointId)
 			authenticatedEndpoints.remove(endpointId)
 			pendingAuthChallenges.remove(endpointId)
+			authTimeoutJobs.remove(endpointId)?.cancel()
+			authInProgress.remove(endpointId)
+			pendingFloodQueue.remove(endpointId)
 			localKeyPairs.remove(endpointId)
 			sentIdentities.remove(endpointId)
 			lastInboundBeaconTime.remove(endpointId)
@@ -391,21 +415,37 @@ class MeshService : Service()
 					val peerUUID = connectedEndpoints[endpointId] ?: return
 					val nonce = pendingAuthChallenges.remove(endpointId) ?: return
 					serviceScope.launch {
-						val node = nodeDao.getNodeById(peerUUID)
-						val isTrusted = node?.trustStatus == "VerifiedSAS" || node?.trustStatus == "VerifiedMutual"
-						val pubKeyB64 = node?.publicKey
-						if (!isTrusted || pubKeyB64 == null) return@launch
-						val pubKeyBytes = Base64.decode(pubKeyB64, Base64.NO_WRAP)
-						val signedData = "$peerUUID:$myUUID:".toByteArray(Charsets.UTF_8) + nonce
-						if (CryptoManager.verifySignature(pubKeyBytes, signedData, body))
+						try
 						{
-							authenticatedEndpoints.add(endpointId)
-							Log.d("MeshService", "Authenticated verified neighbor $peerUUID ($endpointId)")
+							val node = nodeDao.getNodeById(peerUUID)
+							val isTrusted = node?.trustStatus == "VerifiedSAS" || node?.trustStatus == "VerifiedMutual"
+							val pubKeyB64 = node?.publicKey
+							if (!isTrusted || pubKeyB64 == null) return@launch
+							val pubKeyBytes = Base64.decode(pubKeyB64, Base64.NO_WRAP)
+							val signedData = "$peerUUID:$myUUID:".toByteArray(Charsets.UTF_8) + nonce
+							if (CryptoManager.verifySignature(pubKeyBytes, signedData, body))
+							{
+								authTimeoutJobs.remove(endpointId)?.cancel()
+								authenticatedEndpoints.add(endpointId)
+								verifiedNodes.add(peerUUID)
+								Log.d("MeshService", "Authenticated verified neighbor $peerUUID ($endpointId)")
+								pendingFloodQueue.remove(endpointId)?.let { queue ->
+									val snapshot = synchronized(queue) { queue.toList() }
+									snapshot.forEach { queuedBody ->
+										handleFloodEnvelope(endpointId, queuedBody)
+									}
+								}
+							}
+							else
+							{
+								Log.w("MeshService", "Auth challenge failed for $peerUUID ($endpointId)")
+								pendingFloodQueue.remove(endpointId)
+								connectionsClient.disconnectFromEndpoint(endpointId)
+							}
 						}
-						else
+						finally
 						{
-							Log.w("MeshService", "Auth challenge failed for $peerUUID ($endpointId)")
-							connectionsClient.disconnectFromEndpoint(endpointId)
+							authInProgress.remove(endpointId)
 						}
 					}
 				}
@@ -565,7 +605,9 @@ class MeshService : Service()
 
 		serviceScope.launch {
 			nodeDao.getVerifiedNodes().collect { nodes ->
-				verifiedNodes = nodes.map { it.nodeId }.toSet()
+				val fresh = nodes.map { it.nodeId }.toSet()
+				verifiedNodes.retainAll(fresh)
+				verifiedNodes.addAll(fresh)
 			}
 		}
 
@@ -768,11 +810,18 @@ class MeshService : Service()
 	{
 		pendingPeerIdentities.remove(peerUuid)
 		pendingPeerIdentityKeys.remove(peerUuid)
-		authenticatedEndpoints.add(endpointId)
-		verifiedNodes = verifiedNodes + peerUuid
+		val sessionKey = activeSessionKeys[peerUuid] ?: return
+		val myKeyPair = localKeyPairs[endpointId] ?: return
+		val peerEcdhPub = peerEcdhPublicKeys[peerUuid] ?: return
 		serviceScope.launch {
 			ratchetLockFor(peerUuid).withLock {
-				initialiseRatchetIfNeeded(peerUuid, endpointId)
+				val state = CryptoManager.initRatchetSymmetric(
+					sharedSecret = sessionKey,
+					myInitialEcdhKeyPair = myKeyPair,
+					peerInitialEcdhPub = peerEcdhPub,
+					isLexicographicallySmaller = myUUID < peerUuid
+				)
+				secureKeyStore.storeRatchetState(peerUuid, state)
 			}
 			nodeDao.insertNode(
 				NodeEntity(
@@ -783,9 +832,11 @@ class MeshService : Service()
 					System.currentTimeMillis()
 				)
 			)
+			authenticatedEndpoints.add(endpointId)
+			verifiedNodes.add(peerUuid)
+			PeerRepository.updatePeerDisplayName(peerUuid, peerName)
+			PeerRepository.setPeerVerified(peerUuid, true)
 		}
-		PeerRepository.updatePeerDisplayName(peerUuid, peerName)
-		PeerRepository.setPeerVerified(peerUuid, true)
 	}
 
 	fun rejectSasVerification(peerUuid: String)
@@ -927,21 +978,6 @@ class MeshService : Service()
 		broadcastFlood(buf.array(), bypassRateLimit = true)
 	}
 
-	private fun initialiseRatchetIfNeeded(peerUuid: String, endpointId: String)
-	{
-		val sessionKey = activeSessionKeys[peerUuid] ?: return
-		val myKeyPair = localKeyPairs[endpointId] ?: return
-		val peerEcdhPub = peerEcdhPublicKeys[peerUuid] ?: return
-
-		val state = CryptoManager.initRatchetSymmetric(
-			sharedSecret = sessionKey,
-			myInitialEcdhKeyPair = myKeyPair,
-			peerInitialEcdhPub = peerEcdhPub,
-			isLexicographicallySmaller = myUUID < peerUuid
-		)
-		secureKeyStore.storeRatchetState(peerUuid, state)
-	}
-
 	private fun initiateMultiHopKeyExchange(targetUuid: String, isReply: Boolean = false, forceReset: Boolean = false)
 	{
 		if (!forceReset && secureKeyStore.getRatchetState(targetUuid) != null) return
@@ -1062,6 +1098,14 @@ class MeshService : Service()
 		val neighborUuid = connectedEndpoints[fromEndpointId] ?: return
 		if (fromEndpointId !in authenticatedEndpoints || neighborUuid !in verifiedNodes)
 		{
+			if (fromEndpointId in authInProgress)
+			{
+				val queue = pendingFloodQueue.computeIfAbsent(fromEndpointId) { mutableListOf() }
+				synchronized(queue) {
+					if (queue.size < 20) queue.add(body.copyOf())
+				}
+				return
+			}
 			Log.w("MeshService", "Dropped flood from unauthenticated neighbor $neighborUuid")
 			return
 		}
@@ -1351,7 +1395,7 @@ class MeshService : Service()
 									lastSeen = System.currentTimeMillis()
 								)
 							)
-							verifiedNodes = verifiedNodes + targetUuid
+							verifiedNodes.add(targetUuid)
 							PeerRepository.addOrUpdatePeer(
 								Peer(
 									getPeerLabel(targetUuid),
@@ -1622,6 +1666,19 @@ class MeshService : Service()
 	{
 		val nonce = ByteArray(32).also { secureRandom.nextBytes(it) }
 		pendingAuthChallenges[endpointId] = nonce
+		authInProgress.add(endpointId)
+		authTimeoutJobs.remove(endpointId)?.cancel()
+		authTimeoutJobs[endpointId] = serviceScope.launch {
+			delay(5000L.milliseconds)
+			if (endpointId !in authenticatedEndpoints && connectedEndpoints.containsKey(endpointId))
+			{
+				Log.w("MeshService", "Auth challenge timed out for $endpointId, disconnecting")
+				pendingAuthChallenges.remove(endpointId)
+				authInProgress.remove(endpointId)
+				pendingFloodQueue.remove(endpointId)
+				connectionsClient.disconnectFromEndpoint(endpointId)
+			}
+		}
 		val packet = byteArrayOf(PayloadType.VerifyChallenge.code) + nonce
 		connectionsClient.sendPayload(endpointId, Payload.fromBytes(packet))
 	}
