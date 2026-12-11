@@ -111,7 +111,7 @@ class MainActivity : ComponentActivity()
 		enableEdgeToEdge()
 		val savedDisplayName = getSharedPreferences("NodusPreferences", MODE_PRIVATE)
 			.getString("NodusDisplayName", null)
-			?.takeIf { it.isNotBlank() }
+			?.let { MeshService.sanitizeDisplayName(it) }
 		setContent()
 		{
 			NodusTheme(dynamicColor = false)
@@ -181,8 +181,9 @@ fun AppRouter(
 	{
 		LoginScreenContent(
 			onSubmit = { enteredName ->
-				onSaveDisplayName(enteredName)
-				displayName = enteredName
+				val safeName = MeshService.sanitizeDisplayName(enteredName) ?: "Node"
+				onSaveDisplayName(safeName)
+				displayName = safeName
 			}
 		)
 	}

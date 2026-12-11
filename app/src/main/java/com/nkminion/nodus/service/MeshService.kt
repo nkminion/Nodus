@@ -86,12 +86,32 @@ class MeshService : Service()
 		private const val STALE_PEER_TIMEOUT_MS = 40000L
 		private const val MAX_DISPLAY_NAME_LEN = 64
 		private const val MAX_TRACKED_PEERS = 50
-		private val CONTROL_CHARS = Regex("\\p{Cntrl}")
+		private val CONTROL_CHARS = Regex("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]")
+		private val CANONICAL_UUID_REGEX = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+		fun isCanonicalUuid(value: String): Boolean = CANONICAL_UUID_REGEX.matches(value)
+
+		fun sanitizeDisplayName(raw: String): String?
+		{
+			val cleaned = raw.replace(CONTROL_CHARS, "").trim()
+			val end = if (cleaned.length > MAX_DISPLAY_NAME_LEN)
+			{
+				if (Character.isHighSurrogate(cleaned[MAX_DISPLAY_NAME_LEN - 1]))
+				{
+					MAX_DISPLAY_NAME_LEN - 1
+				}
+				else MAX_DISPLAY_NAME_LEN
+			}
+			else cleaned.length
+			return cleaned.substring(0, end).trim().ifBlank { null }
+		}
 	}
 	private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
 		Log.e("MeshService", "Uncaught coroutine exception: ${throwable.message}", throwable)
 	}
 	private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + coroutineExceptionHandler)
+	private val floodDispatchDispatcher = Dispatchers.IO.limitedParallelism(1)
+	private val floodDispatchMutex = Mutex()
 	private var beaconJob: Job? = null
 	private val secureRandom = SecureRandom()
 	private val sentIdentities = ConcurrentHashMap.newKeySet<String>()
@@ -118,6 +138,7 @@ class MeshService : Service()
 	private val authInProgress = ConcurrentHashMap.newKeySet<String>()
 	private val authStateLock = Any()
 	private val timestampLock = Any()
+	private val sasStateLock = Any()
 	private val authTimeoutJobs = ConcurrentHashMap<String, Job>()
 	private val pendingFloodQueue = ConcurrentHashMap<String, MutableList<ByteArray>>()
 	private val pendingConnections = ConcurrentHashMap.newKeySet<String>()
@@ -176,11 +197,13 @@ class MeshService : Service()
 
 	@Volatile
 	var currentSessionDisplayName: String = "Node"
+		set(value) {
+			field = sanitizeDisplayName(value) ?: "Node"
+		}
 	private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
 		if (key == "NodusDisplayName")
 		{
-			currentSessionDisplayName = prefs.getString("NodusDisplayName", null)
-				?.takeIf { it.isNotBlank() } ?: "Node"
+			currentSessionDisplayName = prefs.getString("NodusDisplayName", null) ?: "Node"
 		}
 	}
 	private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback()
@@ -188,7 +211,7 @@ class MeshService : Service()
 		override fun onEndpointFound(endpointId:String, info: DiscoveredEndpointInfo)
 		{
 			val peerUUID = info.endpointName
-			if (peerUUID == myUUID || runCatching { UUID.fromString(peerUUID) }.isFailure) return
+			if (peerUUID == myUUID || !isCanonicalUuid(peerUUID)) return
 			discoveredEndpoints[endpointId] = peerUUID
 
 			serviceScope.launch {
@@ -254,7 +277,7 @@ class MeshService : Service()
 	{
 		override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
 			val remoteUuid = info.endpointName
-			val isValidUuid = runCatching { UUID.fromString(remoteUuid) }.isSuccess
+			val isValidUuid = isCanonicalUuid(remoteUuid)
 			val hasDuplicateEndpoint =
 				connectedEndpoints.any { (ep, uuid) -> ep != endpointId && uuid == remoteUuid && ep in authenticatedEndpoints } ||
 				initiatingEndpoints.any { (ep, uuid) -> ep != endpointId && uuid == remoteUuid }
@@ -277,14 +300,37 @@ class MeshService : Service()
 			if (result.status.isSuccess && remoteUuid != null)
 			{
 				connectedEndpoints[endpointId] = remoteUuid
+				if (remoteUuid in verifiedNodes)
+				{
+					synchronized(authStateLock) {
+						if (connectedEndpoints[endpointId] == remoteUuid)
+						{
+							authInProgress.add(endpointId)
+						}
+					}
+				}
 				serviceScope.launch {
 					val savedNode = nodeDao.getNodeById(remoteUuid)
 					val isVerified = savedNode?.trustStatus == "VerifiedSAS" || savedNode?.trustStatus == "VerifiedMutual"
-					if (connectedEndpoints[endpointId] != remoteUuid) return@launch
+					if (connectedEndpoints[endpointId] != remoteUuid)
+					{
+						synchronized(authStateLock) {
+							authInProgress.remove(endpointId)
+							pendingFloodQueue.remove(endpointId)
+						}
+						return@launch
+					}
 					if (isVerified)
 					{
 						verifiedNodes.add(remoteUuid)
 						sendAuthChallenge(endpointId)
+					}
+					else
+					{
+						synchronized(authStateLock) {
+							authInProgress.remove(endpointId)
+							pendingFloodQueue.remove(endpointId)
+						}
 					}
 					synchronized(authStateLock) {
 						if (connectedEndpoints[endpointId] != remoteUuid) return@synchronized
@@ -320,12 +366,10 @@ class MeshService : Service()
 			pendingConnections.remove(endpointId)
 			initiatingEndpoints.remove(endpointId)
 			endpointAuthTokens.remove(endpointId)
-			localKeyPairs.remove(endpointId)
-			lastKeyExchangeTime.remove(endpointId)
-			sentIdentities.remove(endpointId)
 			lastInboundBeaconTime.remove(endpointId)
 			inboundChatTimestamps.remove(endpointId)
 			inboundControlTimestamps.remove(endpointId)
+			var disconnectedUuid: String? = null
 			synchronized(authStateLock) {
 				val wasAuthenticated = authenticatedEndpoints.remove(endpointId)
 				pendingAuthChallenges.remove(endpointId)
@@ -333,20 +377,8 @@ class MeshService : Service()
 				authInProgress.remove(endpointId)
 				pendingFloodQueue.remove(endpointId)
 				val uuid = connectedEndpoints.remove(endpointId) ?: discoveredEndpoints[endpointId]
-				if (PeerRepository.activeSasVerification.value?.endpointId == endpointId)
-				{
-					PeerRepository.clearSasVerification()
-				}
+				disconnectedUuid = uuid
 				uuid?.let { u ->
-					if (activeSasEndpoints.remove(u, endpointId) || !connectedEndpoints.containsValue(u))
-					{
-						activeSessionKeys.remove(u)
-						activeSasKeyPairs.remove(u)
-						peerEcdhPublicKeys.remove(u)
-						confirmedSasPeers.remove(u)
-						pendingPeerIdentities.remove(u)
-						pendingPeerIdentityKeys.remove(u)
-					}
 					if (wasAuthenticated)
 					{
 						peerLastSeen.remove(u)
@@ -360,6 +392,26 @@ class MeshService : Service()
 					{
 						peerLastSeen.remove(u)
 						PeerRepository.removePeerByUUID(u)
+					}
+				}
+			}
+			synchronized(sasStateLock) {
+				localKeyPairs.remove(endpointId)
+				lastKeyExchangeTime.remove(endpointId)
+				sentIdentities.remove(endpointId)
+				if (PeerRepository.activeSasVerification.value?.endpointId == endpointId)
+				{
+					PeerRepository.clearSasVerification()
+				}
+				disconnectedUuid?.let { u ->
+					if (activeSasEndpoints.remove(u, endpointId) || !connectedEndpoints.containsValue(u))
+					{
+						activeSessionKeys.remove(u)
+						activeSasKeyPairs.remove(u)
+						peerEcdhPublicKeys.remove(u)
+						confirmedSasPeers.remove(u)
+						pendingPeerIdentities.remove(u)
+						pendingPeerIdentityKeys.remove(u)
 					}
 				}
 			}
@@ -386,7 +438,9 @@ class MeshService : Service()
 					{
 						if (body.size < 7) return
 						val buf = ByteBuffer.wrap(body)
-						val reply = buf.get() == 1.toByte()
+						val replyByte = buf.get()
+						if (replyByte != 0.toByte() && replyByte != 1.toByte()) return
+						val reply = replyByte == 1.toByte()
 						val ephLen = buf.short.toInt() and 0xFFFF
 						if (buf.remaining() < ephLen + 2) return
 						val eph = ByteArray(ephLen).also { buf.get(it) }
@@ -396,6 +450,7 @@ class MeshService : Service()
 						val sigLen = buf.short.toInt() and 0xFFFF
 						if (buf.remaining() < sigLen) return
 						val sig = ByteArray(sigLen).also { buf.get(it) }
+						if (buf.hasRemaining()) return
 						arrayOf(reply, eph, idPub, sig)
 					}
 					catch (_: BufferUnderflowException)
@@ -409,7 +464,9 @@ class MeshService : Service()
 					val peerIdPubBytes = parsed[2] as ByteArray
 					val sigBytes = parsed[3] as ByteArray
 
-					val signedData = "$peerUUID:$myUUID:".toByteArray(Charsets.UTF_8) + peerPubBytes
+					val replyByte: Byte = if (isReply) 1 else 0
+					val signedData = "NODUS_KEX_V1:$peerUUID:$myUUID:".toByteArray(Charsets.UTF_8) +
+						byteArrayOf(replyByte) + peerPubBytes
 					if (!CryptoManager.verifySignature(peerIdPubBytes, signedData, sigBytes))
 					{
 						Log.w("MeshService", "Invalid KeyExchange identity signature from $peerUUID")
@@ -418,56 +475,61 @@ class MeshService : Service()
 					serviceScope.launch {
 						val existingNode = nodeDao.getNodeById(peerUUID)
 						val alreadyVerified = existingNode?.trustStatus == "VerifiedSAS" || existingNode?.trustStatus == "VerifiedMutual"
-						if (alreadyVerified || peerUUID in confirmedSasPeers)
-						{
-							Log.w("MeshService", "Rejected KeyExchange for already verified peer $peerUUID")
-							return@launch
-						}
-						if (!isReply)
-						{
-							if (PeerRepository.activeSasVerification.value != null)
+						var existingLocalPair: KeyPair? = null
+						val canProceed = synchronized(sasStateLock) {
+							if (alreadyVerified || (isReply && peerUUID in confirmedSasPeers))
 							{
-								Log.w("MeshService", "Ignored unsolicited KeyExchange while SAS dialog is active")
-								return@launch
+								Log.w("MeshService", "Rejected KeyExchange for already verified peer $peerUUID")
+								return@synchronized false
 							}
-							if (localKeyPairs.containsKey(endpointId))
+							if (!isReply)
 							{
-								if (myUUID < peerUUID) return@launch
-								localKeyPairs.remove(endpointId)
+								if (PeerRepository.activeSasVerification.value != null)
+								{
+									Log.w("MeshService", "Ignored unsolicited KeyExchange while SAS dialog is active")
+									return@synchronized false
+								}
+								if (localKeyPairs.containsKey(endpointId))
+								{
+									if (myUUID < peerUUID) return@synchronized false
+									localKeyPairs.remove(endpointId)
+								}
+								val now = System.currentTimeMillis()
+								val lastKex = lastKeyExchangeTime[endpointId] ?: 0L
+								if (now - lastKex < 2000L)
+								{
+									Log.w("MeshService", "Rate-limited unsolicited KeyExchange from $peerUUID")
+									return@synchronized false
+								}
+								lastKeyExchangeTime[endpointId] = now
+								true
 							}
-							val now = System.currentTimeMillis()
-							val lastKex = lastKeyExchangeTime[endpointId] ?: 0L
-							if (now - lastKex < 5000L)
+							else
 							{
-								Log.w("MeshService", "Rate-limited unsolicited KeyExchange from $peerUUID")
-								return@launch
+								if (PeerRepository.activeSasVerification.value != null) return@synchronized false
+								existingLocalPair = localKeyPairs[endpointId]
+								existingLocalPair != null
 							}
-							lastKeyExchangeTime[endpointId] = now
 						}
-						else if (PeerRepository.activeSasVerification.value != null)
-						{
-							return@launch
-						}
+						if (!canProceed) return@launch
 
-						confirmedSasPeers.remove(peerUUID)
-						pendingPeerIdentities.remove(peerUUID)
-						pendingPeerIdentityKeys.remove(peerUUID)
-						sentIdentities.remove(endpointId)
-
+						val myIdentityPub = secureKeyStore.getMyIdentityPublicKeyBytes()
+						if (myIdentityPub.isEmpty()) return@launch
 						val myKeyPair = if (!isReply) {
-							val freshPair = CryptoManager.generateEcKeyPair()
-							val responsePacket = buildKeyExchangePacket(
-								isReply = true,
-								peerUuid = peerUUID,
-								ephPubBytes = freshPair.public.encoded
-							)
-							connectionsClient.sendPayload(endpointId, Payload.fromBytes(responsePacket))
-							freshPair
+							CryptoManager.generateEcKeyPair()
 						}
 						else
 						{
-							localKeyPairs.remove(endpointId) ?: return@launch
+							existingLocalPair ?: return@launch
 						}
+						val responsePacket = if (!isReply) {
+							buildKeyExchangePacket(
+								isReply = true,
+								peerUuid = peerUUID,
+								ephPubBytes = myKeyPair.public.encoded
+							) ?: return@launch
+						}
+						else null
 
 						val sessionKey = try
 						{
@@ -475,25 +537,54 @@ class MeshService : Service()
 						}
 						catch (e: Exception)
 						{
+							if (isReply)
+							{
+								synchronized(sasStateLock) {
+									localKeyPairs.remove(endpointId, myKeyPair)
+								}
+							}
 							Log.w("MeshService", "Invalid KeyExchange public key from $peerUUID: ${e.message}")
 							return@launch
 						}
-						if (connectedEndpoints[endpointId] != peerUUID) return@launch
-						activeSasEndpoints[peerUUID] = endpointId
-						activeSasKeyPairs[peerUUID] = myKeyPair
-						activeSessionKeys[peerUUID] = sessionKey
-						pendingPeerIdentityKeys[peerUUID] = peerIdPubBytes
 
 						val sasCode = CryptoManager.generateSasCode(
 							myPubKey = myKeyPair.public.encoded,
 							peerPubKey = peerPubBytes,
-							myIdentityPub = secureKeyStore.getMyIdentityPublicKeyBytes(),
+							myIdentityPub = myIdentityPub,
 							peerIdentityPub = peerIdPubBytes,
 							sharedSecret = sessionKey
 						)
 
-						peerEcdhPublicKeys[peerUUID] = peerPubBytes
-						PeerRepository.showSASVerification(peerUUID, endpointId, sasCode)
+						val committed = synchronized(sasStateLock) {
+							if (connectedEndpoints[endpointId] != peerUUID) return@synchronized false
+							if (isReply && peerUUID in confirmedSasPeers) return@synchronized false
+							if (PeerRepository.activeSasVerification.value != null) return@synchronized false
+							if (isReply)
+							{
+								if (localKeyPairs.remove(endpointId) !== myKeyPair) return@synchronized false
+							}
+							else if (localKeyPairs.containsKey(endpointId))
+							{
+								if (myUUID < peerUUID) return@synchronized false
+								localKeyPairs.remove(endpointId)
+							}
+							confirmedSasPeers.remove(peerUUID)
+							pendingPeerIdentities.remove(peerUUID)
+							pendingPeerIdentityKeys.remove(peerUUID)
+							sentIdentities.remove(endpointId)
+							activeSasEndpoints[peerUUID] = endpointId
+							activeSasKeyPairs[peerUUID] = myKeyPair
+							activeSessionKeys[peerUUID] = sessionKey
+							pendingPeerIdentityKeys[peerUUID] = peerIdPubBytes
+							peerEcdhPublicKeys[peerUUID] = peerPubBytes
+							PeerRepository.showSASVerification(peerUUID, endpointId, sasCode)
+							true
+						}
+						if (!committed) return@launch
+						if (responsePacket != null)
+						{
+							connectionsClient.sendPayload(endpointId, Payload.fromBytes(responsePacket))
+						}
 						Log.d("MeshService", "SAS generated for $peerUUID")
 					}
 				}
@@ -533,20 +624,28 @@ class MeshService : Service()
 							val signedData = "NODUS_AUTH_V1:$peerUUID:$myUUID:".toByteArray(Charsets.UTF_8) + linkToken + nonce
 							if (CryptoManager.verifySignature(pubKeyBytes, signedData, body))
 							{
-								val snapshot = synchronized(authStateLock) {
-									if (connectedEndpoints[endpointId] != peerUUID) return@synchronized emptyList()
+								val authenticated = synchronized(authStateLock) {
+									if (connectedEndpoints[endpointId] != peerUUID) return@synchronized false
 									authTimeoutJobs.remove(endpointId)?.cancel()
 									authenticatedEndpoints.add(endpointId)
 									verifiedNodes.add(peerUUID)
 									authInProgress.remove(endpointId)
-									pendingFloodQueue.remove(endpointId)?.toList().orEmpty()
+									val snapshot = pendingFloodQueue.remove(endpointId)?.toList().orEmpty()
+									snapshot.sortedBy { queuedBody ->
+										when {
+											queuedBody.size > 9 && PayloadType.fromByte(queuedBody[9]) == PayloadType.MutualVerifyResponse -> 0
+											queuedBody.size > 9 && PayloadType.fromByte(queuedBody[9]) == PayloadType.MultiHopKeyExchange -> 1
+											else -> 2
+										}
+									}.forEach { queuedBody ->
+										handleFloodEnvelope(endpointId, queuedBody, bypassRateLimit = true)
+									}
+									true
 								}
-								PeerRepository.setPeerVerified(peerUUID, true)
-								Log.d("MeshService", "Authenticated verified neighbor $peerUUID ($endpointId)")
-								snapshot.sortedBy { queuedBody ->
-									if (queuedBody.size > 9 && PayloadType.fromByte(queuedBody[9]) == PayloadType.MultiHopKeyExchange) 0 else 1
-								}.forEach { queuedBody ->
-									handleFloodEnvelope(endpointId, queuedBody)
+								if (authenticated)
+								{
+									Log.d("MeshService", "Authenticated verified neighbor $peerUUID ($endpointId)")
+									PeerRepository.setPeerVerified(peerUUID, true)
 								}
 							}
 							else
@@ -569,9 +668,12 @@ class MeshService : Service()
 				}
 				PayloadType.IdentityAnnounce -> {
 					val peerUUID = connectedEndpoints[endpointId] ?: return
-					if (activeSasEndpoints[peerUUID] != endpointId) return
-					val sessionKey = activeSessionKeys[peerUUID] ?: return
-					val expectedIdPub = pendingPeerIdentityKeys[peerUUID] ?: return
+					val (sessionKey, expectedIdPub) = synchronized(sasStateLock) {
+						if (activeSasEndpoints[peerUUID] != endpointId) return
+						val sk = activeSessionKeys[peerUUID] ?: return
+						val idPub = pendingPeerIdentityKeys[peerUUID] ?: return
+						sk to idPub
+					}
 					if (body.size < 36) return // 2B keyLen + 2B nameLen + 32B HMAC
 
 					val bodyWithoutMac = body.copyOfRange(0, body.size - 32)
@@ -591,6 +693,7 @@ class MeshService : Service()
 						val nameLen = buffer.short.toInt() and 0xFFFF
 						if (buffer.remaining() < nameLen) return
 						val nameBytes = ByteArray(nameLen).also { buffer.get(it) }
+						if (buffer.hasRemaining()) return
 						keyBytes to String(nameBytes, Charsets.UTF_8)
 					}
 					catch (_: BufferUnderflowException)
@@ -610,15 +713,42 @@ class MeshService : Service()
 						Base64.NO_WRAP
 					)
 					val safePeerName = sanitizeDisplayName(peerName) ?: "Node-${peerUUID.take(5)}"
-					pendingPeerIdentities[peerUUID] = safePeerName to publicKeyBase64
-
-					if (peerUUID in confirmedSasPeers)
-					{
-						if (!hasSentIdentityTo(endpointId))
+					var shouldSendIdentity = false
+					var shouldComplete = false
+					synchronized(sasStateLock) {
+						if (activeSessionKeys[peerUUID] !== sessionKey || activeSasEndpoints[peerUUID] != endpointId)
 						{
-							connectionsClient.sendPayload(endpointId, Payload.fromBytes(buildIdentityPacket(sessionKey)))
-							markIdentitySent(endpointId)
+							return
 						}
+						pendingPeerIdentities[peerUUID] = safePeerName to publicKeyBase64
+						if (peerUUID in confirmedSasPeers)
+						{
+							if (!hasSentIdentityTo(endpointId))
+							{
+								markIdentitySent(endpointId)
+								shouldSendIdentity = true
+							}
+							shouldComplete = true
+						}
+					}
+
+					if (shouldSendIdentity)
+					{
+						val idPacket = buildIdentityPacket(sessionKey)
+						if (idPacket == null)
+						{
+							synchronized(sasStateLock) {
+								if (activeSessionKeys[peerUUID] === sessionKey && activeSasEndpoints[peerUUID] == endpointId)
+								{
+									sentIdentities.remove(endpointId)
+								}
+							}
+							return
+						}
+						connectionsClient.sendPayload(endpointId, Payload.fromBytes(idPacket))
+					}
+					if (shouldComplete)
+					{
 						completeSasVerification(peerUUID, endpointId)
 					}
 
@@ -638,13 +768,18 @@ class MeshService : Service()
 		}
 	}
 
-	private fun buildKeyExchangePacket(isReply: Boolean, peerUuid: String, ephPubBytes: ByteArray): ByteArray
+	private fun buildKeyExchangePacket(isReply: Boolean, peerUuid: String, ephPubBytes: ByteArray): ByteArray?
 	{
 		val idPubBytes = secureKeyStore.getMyIdentityPublicKeyBytes()
-		val sig = secureKeyStore.signData("$myUUID:$peerUuid:".toByteArray(Charsets.UTF_8) + ephPubBytes)
+		if (idPubBytes.isEmpty()) return null
+		val replyByte: Byte = if (isReply) 1 else 0
+		val sig = secureKeyStore.signData(
+			"NODUS_KEX_V1:$myUUID:$peerUuid:".toByteArray(Charsets.UTF_8) + byteArrayOf(replyByte) + ephPubBytes
+		)
+		if (sig.isEmpty()) return null
 		val buffer = ByteBuffer.allocate(1 + 1 + 2 + ephPubBytes.size + 2 + idPubBytes.size + 2 + sig.size)
 		buffer.put(PayloadType.KeyExchange.code)
-		buffer.put(if (isReply) 1.toByte() else 0.toByte())
+		buffer.put(replyByte)
 		buffer.putShort(ephPubBytes.size.toShort())
 		buffer.put(ephPubBytes)
 		buffer.putShort(idPubBytes.size.toShort())
@@ -653,9 +788,10 @@ class MeshService : Service()
 		buffer.put(sig)
 		return buffer.array()
 	}
-	private fun buildIdentityPacket(sessionKey: ByteArray): ByteArray
+	private fun buildIdentityPacket(sessionKey: ByteArray): ByteArray?
 	{
 		val publicKeyBytes = secureKeyStore.getMyIdentityPublicKeyBytes()
+		if (publicKeyBytes.isEmpty()) return null
 		val nameBytes = currentSessionDisplayName.toByteArray(Charsets.UTF_8)
 
 		val body = ByteBuffer.allocate(2 + publicKeyBytes.size + 2 + nameBytes.size).apply {
@@ -714,7 +850,7 @@ class MeshService : Service()
 
 		// Fetch UUID
 		myUUID = getOrCreateUUID()
-		currentSessionDisplayName = sharedPreferences.getString("NodusDisplayName", null)?.takeIf { it.isNotBlank() } ?: "Node"
+		currentSessionDisplayName = sharedPreferences.getString("NodusDisplayName", null) ?: "Node"
 
 		db = NodusDatabase.getDBInstance(this)
 
@@ -912,35 +1048,69 @@ class MeshService : Service()
 	fun startKeyExchange(endpointId: String)
 	{
 		val peerUuid = connectedEndpoints[endpointId] ?: return
-		confirmedSasPeers.remove(peerUuid)
-		pendingPeerIdentities.remove(peerUuid)
-		pendingPeerIdentityKeys.remove(peerUuid)
-		sentIdentities.remove(endpointId)
 		val keyPair = CryptoManager.generateEcKeyPair()
-		localKeyPairs[endpointId] = keyPair
+		synchronized(sasStateLock) {
+			confirmedSasPeers.remove(peerUuid)
+			pendingPeerIdentities.remove(peerUuid)
+			pendingPeerIdentityKeys.remove(peerUuid)
+			sentIdentities.remove(endpointId)
+			localKeyPairs[endpointId] = keyPair
+		}
 
 		val packet = buildKeyExchangePacket(
 			isReply = false,
 			peerUuid = peerUuid,
 			ephPubBytes = keyPair.public.encoded
-		)
+		) ?: run {
+			synchronized(sasStateLock) {
+				localKeyPairs.remove(endpointId, keyPair)
+			}
+			return
+		}
 		connectionsClient.sendPayload(endpointId, Payload.fromBytes(packet))
 	}
 
 	fun confirmSasVerification(peerUuid: String, endpointId: String) {
-		val sessionKey = activeSessionKeys[peerUuid]
-		if (sessionKey != null && activeSasEndpoints[peerUuid] == endpointId && connectedEndpoints[endpointId] == peerUuid) {
-			confirmedSasPeers.add(peerUuid)
-			PeerRepository.clearSasVerification()
+		val sessionKey = synchronized(sasStateLock) {
+			val sk = activeSessionKeys[peerUuid]
+			if (sk != null && activeSasEndpoints[peerUuid] == endpointId && connectedEndpoints[endpointId] == peerUuid) {
+				confirmedSasPeers.add(peerUuid)
+				lastKeyExchangeTime[endpointId] = System.currentTimeMillis()
+				PeerRepository.clearSasVerification()
+				sk
+			} else {
+				null
+			}
+		} ?: return
 
-			serviceScope.launch {
-				if (!hasSentIdentityTo(endpointId)) {
-					connectionsClient.sendPayload(
-						endpointId,
-						Payload.fromBytes(buildIdentityPacket(sessionKey))
-					)
-					markIdentitySent(endpointId)
+		serviceScope.launch {
+			var shouldSend = false
+			var shouldComplete = false
+			synchronized(sasStateLock) {
+				if (activeSessionKeys[peerUuid] === sessionKey && activeSasEndpoints[peerUuid] == endpointId) {
+					shouldComplete = true
+					if (!hasSentIdentityTo(endpointId)) {
+						markIdentitySent(endpointId)
+						shouldSend = true
+					}
 				}
+			}
+			if (shouldSend) {
+				val idPacket = buildIdentityPacket(sessionKey) ?: run {
+					synchronized(sasStateLock) {
+						if (activeSessionKeys[peerUuid] === sessionKey && activeSasEndpoints[peerUuid] == endpointId) {
+							sentIdentities.remove(endpointId)
+							confirmedSasPeers.remove(peerUuid)
+						}
+					}
+					return@launch
+				}
+				connectionsClient.sendPayload(
+					endpointId,
+					Payload.fromBytes(idPacket)
+				)
+			}
+			if (shouldComplete) {
 				completeSasVerification(peerUuid, endpointId)
 			}
 		}
@@ -948,28 +1118,45 @@ class MeshService : Service()
 
 	private fun completeSasVerification(peerUuid: String, endpointId: String)
 	{
-		if (activeSasEndpoints[peerUuid] != endpointId) return
-		val (peerName, publicKeyBase64) = pendingPeerIdentities.remove(peerUuid) ?: return
-		activeSasEndpoints.remove(peerUuid, endpointId)
-		pendingPeerIdentityKeys.remove(peerUuid)
-		val sessionKey = activeSessionKeys.remove(peerUuid) ?: return
-		val myKeyPair = activeSasKeyPairs.remove(peerUuid) ?: return
-		val peerEcdhPub = peerEcdhPublicKeys.remove(peerUuid) ?: return
-		localKeyPairs.remove(endpointId)
+		var peerName = ""
+		var publicKeyBase64 = ""
+		var sessionKey: ByteArray? = null
+		var myKeyPair: KeyPair? = null
+		var peerEcdhPub: ByteArray? = null
+		val ready = synchronized(sasStateLock) {
+			if (activeSasEndpoints[peerUuid] != endpointId) return@synchronized false
+			val pending = pendingPeerIdentities.remove(peerUuid) ?: return@synchronized false
+			peerName = pending.first
+			publicKeyBase64 = pending.second
+			activeSasEndpoints.remove(peerUuid, endpointId)
+			pendingPeerIdentityKeys.remove(peerUuid)
+			sessionKey = activeSessionKeys.remove(peerUuid)
+			myKeyPair = activeSasKeyPairs.remove(peerUuid)
+			peerEcdhPub = peerEcdhPublicKeys.remove(peerUuid)
+			localKeyPairs.remove(endpointId)
+			sessionKey != null && myKeyPair != null && peerEcdhPub != null
+		}
+		if (!ready) return
+		val resolvedSessionKey = sessionKey ?: return
+		val resolvedKeyPair = myKeyPair ?: return
+		val resolvedPeerEcdhPub = peerEcdhPub ?: return
 		serviceScope.launch {
-			ratchetLockFor(peerUuid).withLock {
+			val stored = ratchetLockFor(peerUuid).withLock {
 				val state = CryptoManager.initRatchetSymmetric(
-					sharedSecret = sessionKey,
-					myInitialEcdhKeyPair = myKeyPair,
-					peerInitialEcdhPub = peerEcdhPub,
+					sharedSecret = resolvedSessionKey,
+					myInitialEcdhKeyPair = resolvedKeyPair,
+					peerInitialEcdhPub = resolvedPeerEcdhPub,
 					isLexicographicallySmaller = myUUID < peerUuid
 				)
-				if (!secureKeyStore.storeRatchetState(peerUuid, state))
-				{
+				secureKeyStore.storeRatchetState(peerUuid, state)
+			}
+			if (!stored)
+			{
+				synchronized(sasStateLock) {
 					confirmedSasPeers.remove(peerUuid)
-					Log.e("MeshService", "Failed to store initial SAS ratchet state for $peerUuid")
-					return@launch
 				}
+				Log.e("MeshService", "Failed to store initial SAS ratchet state for $peerUuid")
+				return@launch
 			}
 			nodeDao.insertNode(
 				NodeEntity(
@@ -994,16 +1181,18 @@ class MeshService : Service()
 
 	fun rejectSasVerification(peerUuid: String, endpointId: String)
 	{
-		activeSasEndpoints.remove(peerUuid, endpointId)
-		activeSessionKeys.remove(peerUuid)
-		activeSasKeyPairs.remove(peerUuid)
-		peerEcdhPublicKeys.remove(peerUuid)
-		confirmedSasPeers.remove(peerUuid)
-		pendingPeerIdentities.remove(peerUuid)
-		pendingPeerIdentityKeys.remove(peerUuid)
-		localKeyPairs.remove(endpointId)
-		sentIdentities.remove(endpointId)
-		PeerRepository.clearSasVerification()
+		synchronized(sasStateLock) {
+			activeSasEndpoints.remove(peerUuid, endpointId)
+			activeSessionKeys.remove(peerUuid)
+			activeSasKeyPairs.remove(peerUuid)
+			peerEcdhPublicKeys.remove(peerUuid)
+			confirmedSasPeers.remove(peerUuid)
+			pendingPeerIdentities.remove(peerUuid)
+			pendingPeerIdentityKeys.remove(peerUuid)
+			localKeyPairs.remove(endpointId)
+			sentIdentities.remove(endpointId)
+			PeerRepository.clearSasVerification()
+		}
 	}
 
 	fun verifyPeer(targetUuid: String)
@@ -1144,6 +1333,7 @@ class MeshService : Service()
 		val senderBytes = myUUID.toByteArray(Charsets.UTF_8)
 		val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
 		val sig = secureKeyStore.signData("$msgUuid:$myUUID:$targetUuid".toByteArray(Charsets.UTF_8))
+		if (sig.isEmpty()) return
 
 		val buf = ByteBuffer.allocate(1 + 16 + 2 + senderBytes.size + 2 + targetBytes.size + 2 + sig.size)
 		buf.put(PayloadType.ChatAck.code)
@@ -1161,7 +1351,9 @@ class MeshService : Service()
 	private fun sendMultiHopKeyExchangePacket(targetUuid: String, isReply: Boolean, ephPubBytes: ByteArray)
 	{
 		val timestamp = System.currentTimeMillis()
-		val header = "$myUUID:$targetUuid:$timestamp:".toByteArray(Charsets.UTF_8)
+		val replyByte: Byte = if (isReply) 1 else 0
+		val header = "NODUS_MHKEX_V1:$myUUID:$targetUuid:$timestamp:".toByteArray(Charsets.UTF_8) +
+			byteArrayOf(replyByte)
 		val signature = secureKeyStore.signData(header + ephPubBytes)
 		if (signature.isEmpty()) return
 
@@ -1171,7 +1363,7 @@ class MeshService : Service()
 			1 + 1 + 8 + 2 + senderBytes.size + 2 + targetBytes.size + 2 + ephPubBytes.size + signature.size
 		)
 		buf.put(PayloadType.MultiHopKeyExchange.code)
-		buf.put(if (isReply) 1.toByte() else 0.toByte())
+		buf.put(replyByte)
 		buf.putLong(timestamp)
 		buf.putShort(senderBytes.size.toShort())
 		buf.put(senderBytes)
@@ -1210,7 +1402,10 @@ class MeshService : Service()
 				val now = System.currentTimeMillis()
 				val directUuids = connectedEndpoints.values.toSet()
 				peerLastSeen.entries.removeIf { (uuid, lastSeen) ->
-					val isStale = uuid !in directUuids && (now - lastSeen) > STALE_PEER_TIMEOUT_MS
+					val isDirectOrPending = uuid in directUuids ||
+						discoveredEndpoints.containsValue(uuid) ||
+						initiatingEndpoints.containsValue(uuid)
+					val isStale = !isDirectOrPending && (now - lastSeen) > STALE_PEER_TIMEOUT_MS
 					if (isStale)
 					{
 						PeerRepository.removePeerByUUID(uuid)
@@ -1227,17 +1422,20 @@ class MeshService : Service()
 					val uuidBytes = myUUID.toByteArray(Charsets.UTF_8)
 					val nameBytes = name.toByteArray(Charsets.UTF_8)
 					val sig = secureKeyStore.signData("$myUUID:$name:$timestamp".toByteArray(Charsets.UTF_8))
-					val beacon = ByteBuffer.allocate(1 + 8 + 2 + uuidBytes.size + 2 + nameBytes.size + 2 + sig.size).apply {
-						put(PayloadType.PresenceBeacon.code)
-						putLong(timestamp)
-						putShort(uuidBytes.size.toShort())
-						put(uuidBytes)
-						putShort(nameBytes.size.toShort())
-						put(nameBytes)
-						putShort(sig.size.toShort())
-						put(sig)
-					}.array()
-					broadcastFlood(beacon, bypassRateLimit = true)
+					if (sig.isNotEmpty())
+					{
+						val beacon = ByteBuffer.allocate(1 + 8 + 2 + uuidBytes.size + 2 + nameBytes.size + 2 + sig.size).apply {
+							put(PayloadType.PresenceBeacon.code)
+							putLong(timestamp)
+							putShort(uuidBytes.size.toShort())
+							put(uuidBytes)
+							putShort(nameBytes.size.toShort())
+							put(nameBytes)
+							putShort(sig.size.toShort())
+							put(sig)
+						}.array()
+						broadcastFlood(beacon, bypassRateLimit = true)
+					}
 				}
 			}
 		}
@@ -1279,16 +1477,21 @@ class MeshService : Service()
 		return sentCount > 0
 	}
 
-	private fun handleFloodEnvelope(fromEndpointId: String, body: ByteArray)
+	private fun handleFloodEnvelope(fromEndpointId: String, body: ByteArray, bypassRateLimit: Boolean = false): Job?
 	{
-		val neighborUuid = connectedEndpoints[fromEndpointId] ?: return
+		val neighborUuid = connectedEndpoints[fromEndpointId] ?: return null
 		val shouldDrop = synchronized(authStateLock) {
 			if (fromEndpointId !in authenticatedEndpoints || neighborUuid !in verifiedNodes)
 			{
 				if (fromEndpointId in authInProgress)
 				{
-					val queue = pendingFloodQueue.computeIfAbsent(fromEndpointId) { mutableListOf() }
-					if (queue.size < 20) queue.add(body.copyOf())
+					if (body.size >= 10)
+					{
+						val packetId = ByteBuffer.wrap(body).long
+						val queue = pendingFloodQueue.computeIfAbsent(fromEndpointId) { mutableListOf() }
+						val alreadyQueued = queue.any { it.size >= 8 && ByteBuffer.wrap(it).long == packetId }
+						if (!alreadyQueued && queue.size < 20) queue.add(body.copyOf())
+					}
 					return@synchronized true
 				}
 				Log.w("MeshService", "Dropped flood from unauthenticated neighbor $neighborUuid")
@@ -1296,65 +1499,68 @@ class MeshService : Service()
 			}
 			false
 		}
-		if (shouldDrop) return
+		if (shouldDrop) return null
 
-		if (body.size < 10) return
+		if (body.size < 10) return null
 		val buffer = ByteBuffer.wrap(body)
 		val packetId = buffer.long
 		val ttl = buffer.get()
-		if (ttl !in 1..MAX_TTL) return
+		if (ttl !in 1..MAX_TTL) return null
 
 		val alreadySeen = synchronized(seenPacketIds) { seenPacketIds.containsKey(packetId) }
-		if (alreadySeen) return
+		if (alreadySeen) return null
 
 		val innerPayload = ByteArray(buffer.remaining()).also { buffer.get(it) }
-		val innerType = innerPayload.firstOrNull()?.let { PayloadType.fromByte(it) } ?: return
+		val innerType = innerPayload.firstOrNull()?.let { PayloadType.fromByte(it) } ?: return null
 		if (innerType != PayloadType.PresenceBeacon &&
 			innerType != PayloadType.ChatMessage &&
 			innerType != PayloadType.ChatAck &&
 			innerType != PayloadType.MutualVerifyRequest &&
 			innerType != PayloadType.MutualVerifyResponse &&
 			innerType != PayloadType.MultiHopKeyExchange
-		) return
+		) return null
 
-		val now = System.currentTimeMillis()
-		when (innerType)
+		if (!bypassRateLimit)
 		{
-			PayloadType.PresenceBeacon -> {
-				if (now - (lastInboundBeaconTime[fromEndpointId] ?: 0L) < RATE_LIMIT_MS) return
-				lastInboundBeaconTime[fromEndpointId] = now
-			}
-			PayloadType.ChatMessage -> {
-				val window = inboundChatTimestamps.computeIfAbsent(fromEndpointId) { ArrayDeque() }
-				synchronized(window) {
-					while (window.isNotEmpty() && now - window.first() > CHAT_BURST_WINDOW_MS)
-					{
-						window.removeFirst()
-					}
-					if (window.size >= CHAT_BURST_LIMIT) return
-					window.addLast(now)
+			val now = System.currentTimeMillis()
+			when (innerType)
+			{
+				PayloadType.PresenceBeacon -> {
+					if (now - (lastInboundBeaconTime[fromEndpointId] ?: 0L) < RATE_LIMIT_MS) return null
+					lastInboundBeaconTime[fromEndpointId] = now
 				}
-			}
-			else -> {
-				val window = inboundControlTimestamps.computeIfAbsent(fromEndpointId) { ArrayDeque() }
-				synchronized(window) {
-					while (window.isNotEmpty() && now - window.first() > CONTROL_BURST_WINDOW_MS)
-					{
-						window.removeFirst()
+				PayloadType.ChatMessage -> {
+					val window = inboundChatTimestamps.computeIfAbsent(fromEndpointId) { ArrayDeque() }
+					synchronized(window) {
+						while (window.isNotEmpty() && now - window.first() > CHAT_BURST_WINDOW_MS)
+						{
+							window.removeFirst()
+						}
+						if (window.size >= CHAT_BURST_LIMIT) return null
+						window.addLast(now)
 					}
-					if (window.size >= CONTROL_BURST_LIMIT) return
-					window.addLast(now)
+				}
+				else -> {
+					val window = inboundControlTimestamps.computeIfAbsent(fromEndpointId) { ArrayDeque() }
+					synchronized(window) {
+						while (window.isNotEmpty() && now - window.first() > CONTROL_BURST_WINDOW_MS)
+						{
+							window.removeFirst()
+						}
+						if (window.size >= CONTROL_BURST_LIMIT) return null
+						window.addLast(now)
+					}
 				}
 			}
 		}
 
 		synchronized(seenPacketIds) {
-			if (seenPacketIds.containsKey(packetId)) return
+			if (seenPacketIds.containsKey(packetId)) return null
 			seenPacketIds[packetId] = true
 		}
 		val hops = (MAX_TTL - ttl) + 1
 
-		dispatchFloodedPayload(hops, innerPayload)
+		val job = dispatchFloodedPayload(hops, innerPayload)
 
 		if (ttl > 1) {
 			val nextEnvelope = packFloodEnvelope(packetId, (ttl - 1).toByte(), innerPayload)
@@ -1364,36 +1570,38 @@ class MeshService : Service()
 				}
 			}
 		}
+		return job
 	}
 
-	private fun dispatchFloodedPayload(hops: Int, innerPayload: ByteArray)
+	private fun dispatchFloodedPayload(hops: Int, innerPayload: ByteArray): Job?
 	{
-		if (innerPayload.isEmpty()) return
-		val innerType = PayloadType.fromByte(innerPayload[0]) ?: return
+		if (innerPayload.isEmpty()) return null
+		val innerType = PayloadType.fromByte(innerPayload[0]) ?: return null
 		val innerBody = innerPayload.copyOfRange(1, innerPayload.size)
 
-		when (innerType) {
+		return when (innerType) {
 			PayloadType.PresenceBeacon -> {
 				val parsed = try
 				{
-					if (innerBody.size < 14) return
+					if (innerBody.size < 14) return null
 					val buf = ByteBuffer.wrap(innerBody)
 					val ts = buf.long
 					val uuidLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < uuidLen + 2) return
+					if (buf.remaining() < uuidLen + 2) return null
 					val sender = ByteArray(uuidLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 					val nameLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < nameLen + 2) return
+					if (buf.remaining() < nameLen + 2) return null
 					val name = ByteArray(nameLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 					val sigLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < sigLen) return
+					if (buf.remaining() < sigLen) return null
 					val sig = ByteArray(sigLen).also { buf.get(it) }
+					if (buf.hasRemaining()) return null
 					arrayOf(ts, sender, name, sig)
 				}
 				catch (_: BufferUnderflowException)
 				{
 					Log.w("MeshService", "Malformed PresenceBeacon dropped")
-					return
+					return null
 				}
 
 				val timestamp = parsed[0] as Long
@@ -1401,161 +1609,170 @@ class MeshService : Service()
 				val rawName = parsed[2] as String
 				val beaconName = sanitizeDisplayName(rawName)
 				val sigBytes = parsed[3] as ByteArray
-				if (senderUuid == myUUID || runCatching { UUID.fromString(senderUuid) }.isFailure) return
+				if (senderUuid == myUUID || !isCanonicalUuid(senderUuid)) return null
 				val hasAuthenticatedDirect = synchronized(authStateLock) {
 					connectedEndpoints.any { (ep, u) -> u == senderUuid && ep in authenticatedEndpoints }
 				}
-				if (hasAuthenticatedDirect) return
+				if (hasAuthenticatedDirect) return null
 
-				serviceScope.launch {
-					val savedNode = nodeDao.getNodeById(senderUuid)
-					if (savedNode?.publicKey != null)
-					{
-						val pubKeyBytes = Base64.decode(savedNode.publicKey, Base64.NO_WRAP)
-						val signedData = "$senderUuid:$rawName:$timestamp".toByteArray(Charsets.UTF_8)
-						if (!CryptoManager.verifySignature(pubKeyBytes, signedData, sigBytes))
+				serviceScope.launch(floodDispatchDispatcher) {
+					floodDispatchMutex.withLock {
+						val savedNode = nodeDao.getNodeById(senderUuid)
+						if (savedNode?.publicKey != null)
 						{
-							Log.w("MeshService", "Invalid PresenceBeacon signature for $senderUuid")
-							return@launch
+							val pubKeyBytes = Base64.decode(savedNode.publicKey, Base64.NO_WRAP)
+							val signedData = "$senderUuid:$rawName:$timestamp".toByteArray(Charsets.UTF_8)
+							if (!CryptoManager.verifySignature(pubKeyBytes, signedData, sigBytes))
+							{
+								Log.w("MeshService", "Invalid PresenceBeacon signature for $senderUuid")
+								return@withLock
+							}
+							val isNewer = synchronized(timestampLock) {
+								val prevTs = lastBeaconTimestamp[senderUuid] ?: 0L
+								if (timestamp <= prevTs) false
+								else {
+									lastBeaconTimestamp[senderUuid] = timestamp
+									true
+								}
+							}
+							if (!isNewer) return@withLock
 						}
-						val isNewer = synchronized(timestampLock) {
-							val prevTs = lastBeaconTimestamp[senderUuid] ?: 0L
-							if (timestamp <= prevTs) false
-							else {
-								lastBeaconTimestamp[senderUuid] = timestamp
-								true
+						else if (!peerLastSeen.containsKey(senderUuid) && peerLastSeen.size >= MAX_TRACKED_PEERS)
+						{
+							return@withLock
+						}
+						peerLastSeen[senderUuid] = System.currentTimeMillis()
+
+						val isVerified = savedNode?.let {
+							it.trustStatus == "VerifiedSAS" || it.trustStatus == "VerifiedMutual"
+						} ?: false
+
+						val existingPeerName = PeerRepository.peers.value.firstOrNull { it.uuid == senderUuid }?.displayName
+						val resolvedName = if (savedNode != null)
+						{
+							beaconName ?: savedNode.displayName ?: "Node-${senderUuid.take(5)}"
+						}
+						else
+						{
+							existingPeerName ?: beaconName ?: "Node-${senderUuid.take(5)}"
+						}
+
+						PeerRepository.addOrUpdatePeer(
+							Peer(
+								displayName = resolvedName,
+								uuid = senderUuid,
+								isVerified = isVerified,
+								hops = hops
+							)
+						)
+						if (savedNode != null)
+						{
+							nodeDao.updateLastSeen(senderUuid)
+							if (beaconName != null)
+							{
+								nodeDao.updateDisplayName(senderUuid, beaconName)
 							}
 						}
-						if (!isNewer) return@launch
 					}
-					else if (!peerLastSeen.containsKey(senderUuid) && peerLastSeen.size >= MAX_TRACKED_PEERS)
-					{
-						return@launch
-					}
-					peerLastSeen[senderUuid] = System.currentTimeMillis()
-
-					val isVerified = savedNode?.let {
-						it.trustStatus == "VerifiedSAS" || it.trustStatus == "VerifiedMutual"
-					} ?: false
-
-					val existingPeerName = PeerRepository.peers.value.firstOrNull { it.uuid == senderUuid }?.displayName
-					val resolvedName = if (savedNode != null)
-					{
-						beaconName ?: savedNode.displayName ?: "Node-${senderUuid.take(5)}"
-					}
-					else
-					{
-						existingPeerName ?: beaconName ?: "Node-${senderUuid.take(5)}"
-					}
-
-					PeerRepository.addOrUpdatePeer(
-						Peer(
-							displayName = resolvedName,
-							uuid = senderUuid,
-							isVerified = isVerified,
-							hops = hops
-						)
-					)
-					if (savedNode != null)
-					{
-						nodeDao.updateLastSeen(senderUuid)
-						if (beaconName != null)
-						{
-							nodeDao.updateDisplayName(senderUuid, beaconName)
-						}					}
 				}
 			}
 
 			PayloadType.MutualVerifyRequest -> {
 				val parsed = try
 				{
-					if (innerBody.size < 14) return
+					if (innerBody.size < 14) return null
 					val buf = ByteBuffer.wrap(innerBody)
 					val ts = buf.long
 					val reqLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < reqLen + 4) return
+					if (buf.remaining() < reqLen + 4) return null
 					val req = ByteArray(reqLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 					val targetLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < targetLen + 2) return
+					if (buf.remaining() < targetLen + 2) return null
 					val target = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 					val sigLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < sigLen) return
+					if (buf.remaining() < sigLen) return null
 					val sig = ByteArray(sigLen).also { buf.get(it) }
+					if (buf.hasRemaining()) return null
 					arrayOf(ts, req, target, sig)
 				}
 				catch (_: BufferUnderflowException)
 				{
 					Log.w("MeshService", "Malformed MutualVerifyRequest dropped")
-					return
+					return null
 				}
 				val reqTimestamp = parsed[0] as Long
 				val requesterUuid = parsed[1] as String
 				val targetUuid = parsed[2] as String
 				val reqSig = parsed[3] as ByteArray
-				if (requesterUuid == myUUID || targetUuid == myUUID) return
-				if (runCatching { UUID.fromString(requesterUuid); UUID.fromString(targetUuid) }.isFailure) return
+				if (requesterUuid == myUUID || targetUuid == myUUID) return null
+				if (!isCanonicalUuid(requesterUuid) || !isCanonicalUuid(targetUuid)) return null
 
-				serviceScope.launch {
-					val requesterNode = nodeDao.getNodeById(requesterUuid)
-					val isRequesterTrusted = requesterNode?.trustStatus == "VerifiedSAS" || requesterNode?.trustStatus == "VerifiedMutual"
-					val reqPubB64 = requesterNode?.publicKey
-					if (!isRequesterTrusted || reqPubB64 == null) return@launch
+				serviceScope.launch(floodDispatchDispatcher) {
+					floodDispatchMutex.withLock {
+						val requesterNode = nodeDao.getNodeById(requesterUuid)
+						val isRequesterTrusted = requesterNode?.trustStatus == "VerifiedSAS" || requesterNode?.trustStatus == "VerifiedMutual"
+						val reqPubB64 = requesterNode?.publicKey
+						if (!isRequesterTrusted || reqPubB64 == null) return@withLock
 
-					val reqPubBytes = runCatching { Base64.decode(reqPubB64, Base64.NO_WRAP) }.getOrNull() ?: return@launch
-					val reqSignedData = "NODUS_MVR_V1:$requesterUuid:$targetUuid:$reqTimestamp".toByteArray(Charsets.UTF_8)
-					if (!CryptoManager.verifySignature(reqPubBytes, reqSignedData, reqSig))
-					{
-						Log.w("MeshService", "Invalid MutualVerifyRequest signature from $requesterUuid")
-						return@launch
-					}
-					val isNewerReq = synchronized(timestampLock) {
-						val prevReqTs = lastMutualReqTimestamp[requesterUuid] ?: 0L
-						if (reqTimestamp <= prevReqTs) false
-						else {
-							lastMutualReqTimestamp[requesterUuid] = reqTimestamp
-							true
+						val reqPubBytes = runCatching { Base64.decode(reqPubB64, Base64.NO_WRAP) }.getOrNull() ?: return@withLock
+						val reqSignedData = "NODUS_MVR_V1:$requesterUuid:$targetUuid:$reqTimestamp".toByteArray(Charsets.UTF_8)
+						if (!CryptoManager.verifySignature(reqPubBytes, reqSignedData, reqSig))
+						{
+							Log.w("MeshService", "Invalid MutualVerifyRequest signature from $requesterUuid")
+							return@withLock
 						}
-					}
-					if (!isNewerReq) return@launch
+						val isNewerReq = synchronized(timestampLock) {
+							val prevReqTs = lastMutualReqTimestamp[requesterUuid] ?: 0L
+							if (reqTimestamp <= prevReqTs) false
+							else {
+								lastMutualReqTimestamp[requesterUuid] = reqTimestamp
+								true
+							}
+						}
+						if (!isNewerReq) return@withLock
 
-					val targetNode = nodeDao.getNodeById(targetUuid)
-					val isTrusted = targetNode?.trustStatus == "VerifiedSAS" ||
-							targetNode?.trustStatus == "VerifiedMutual"
+						val targetNode = nodeDao.getNodeById(targetUuid)
+						val isTrusted = targetNode?.trustStatus == "VerifiedSAS" ||
+								targetNode?.trustStatus == "VerifiedMutual"
 
-					Log.d("MeshService", "Bridge lookup for $targetUuid: trusted=$isTrusted, hasKey=${targetNode?.publicKey != null}")
-					if (isTrusted && targetNode.publicKey != null) {
-						val respTs = System.currentTimeMillis()
-						val attestationPayload = "NODUS_MV_V1:$requesterUuid:$myUUID:$targetUuid:${targetNode.publicKey}:$respTs".toByteArray(Charsets.UTF_8)
-						val signature = secureKeyStore.signData(attestationPayload)
-						if (signature.isEmpty()) return@launch
+						Log.d("MeshService", "Bridge lookup for $targetUuid: trusted=$isTrusted, hasKey=${targetNode?.publicKey != null}")
+						if (isTrusted && targetNode.publicKey != null) {
+							val respTs = System.currentTimeMillis()
+							val attestationPayload = "NODUS_MV_V1:$requesterUuid:$myUUID:$targetUuid:${targetNode.publicKey}:$respTs".toByteArray(Charsets.UTF_8)
+							val signature = secureKeyStore.signData(attestationPayload)
+							if (signature.isEmpty()) return@withLock
 
-						val reqBytes = requesterUuid.toByteArray(Charsets.UTF_8)
-						val bridgeBytes = myUUID.toByteArray(Charsets.UTF_8)
-						val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
-						val pubKeyBytes = targetNode.publicKey.toByteArray(Charsets.UTF_8)
+							val reqBytes = requesterUuid.toByteArray(Charsets.UTF_8)
+							val bridgeBytes = myUUID.toByteArray(Charsets.UTF_8)
+							val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
+							val pubKeyBytes = targetNode.publicKey.toByteArray(Charsets.UTF_8)
 
-						val out = ByteBuffer.allocate(
-							1 + 8 + 2 + reqBytes.size + 2 + bridgeBytes.size + 2 + targetBytes.size + 2 + pubKeyBytes.size + signature.size
-						)
-						out.put(PayloadType.MutualVerifyResponse.code)
-						out.putLong(respTs)
-						out.putShort(reqBytes.size.toShort())
-						out.put(reqBytes)
-						out.putShort(bridgeBytes.size.toShort())
-						out.put(bridgeBytes)
-						out.putShort(targetBytes.size.toShort())
-						out.put(targetBytes)
-						out.putShort(pubKeyBytes.size.toShort())
-						out.put(pubKeyBytes)
-						out.put(signature)
+							val out = ByteBuffer.allocate(
+								1 + 8 + 2 + reqBytes.size + 2 + bridgeBytes.size + 2 + targetBytes.size + 2 + pubKeyBytes.size + signature.size
+							)
+							out.put(PayloadType.MutualVerifyResponse.code)
+							out.putLong(respTs)
+							out.putShort(reqBytes.size.toShort())
+							out.put(reqBytes)
+							out.putShort(bridgeBytes.size.toShort())
+							out.put(bridgeBytes)
+							out.putShort(targetBytes.size.toShort())
+							out.put(targetBytes)
+							out.putShort(pubKeyBytes.size.toShort())
+							out.put(pubKeyBytes)
+							out.put(signature)
 
-						delay(600L.milliseconds)
-						broadcastFlood(out.array(), bypassRateLimit = true)
-					}
-					else
-					{
-						Log.w("MeshService", "Bridge cannot vouch for $targetUuid (trusted=$isTrusted, hasKey=${targetNode?.publicKey != null})")
-						return@launch
+							val packetBytes = out.array()
+							serviceScope.launch {
+								delay(600L.milliseconds)
+								broadcastFlood(packetBytes, bypassRateLimit = true)
+							}
+						}
+						else
+						{
+							Log.w("MeshService", "Bridge cannot vouch for $targetUuid (trusted=$isTrusted, hasKey=${targetNode?.publicKey != null})")
+							return@withLock
+						}
 					}
 				}
 			}
@@ -1563,125 +1780,142 @@ class MeshService : Service()
 			PayloadType.MutualVerifyResponse -> {
 				try
 				{
-					if (innerBody.size < 16) return
+					if (innerBody.size < 16) return null
 					val buf = ByteBuffer.wrap(innerBody)
 					val respTs = buf.long
 
 					val reqLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < reqLen + 6) return
+					if (buf.remaining() < reqLen + 6) return null
 					val requesterUuid =
 						ByteArray(reqLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 
 					val bridgeLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < bridgeLen + 4) return
+					if (buf.remaining() < bridgeLen + 4) return null
 					val bridgeUuid =
 						ByteArray(bridgeLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 
 					val targetLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < targetLen + 2) return
+					if (buf.remaining() < targetLen + 2) return null
 					val targetUuid =
 						ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 
-					if (targetUuid != myUUID && requesterUuid != myUUID) return
-					if (runCatching { UUID.fromString(requesterUuid); UUID.fromString(bridgeUuid); UUID.fromString(targetUuid) }.isFailure) return
+					if (targetUuid != myUUID && requesterUuid != myUUID) return null
+					if (!isCanonicalUuid(requesterUuid) || !isCanonicalUuid(bridgeUuid) || !isCanonicalUuid(targetUuid)) return null
 
 					val pubKeyLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < pubKeyLen) return
+					if (buf.remaining() < pubKeyLen) return null
 					val targetPubKeyBase64 =
 						ByteArray(pubKeyLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 
 					val signatureBytes = ByteArray(buf.remaining()).also { buf.get(it) }
 					val isValidEcKey = runCatching {
 						val raw = Base64.decode(targetPubKeyBase64, Base64.NO_WRAP)
-						KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(raw))
-					}.isSuccess
-					if (!isValidEcKey) return
-					if (requesterUuid == myUUID && !pendingMutualVerifications.containsKey(targetUuid)) return
+						Base64.encodeToString(raw, Base64.NO_WRAP) == targetPubKeyBase64 &&
+							KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(raw)) != null
+					}.getOrDefault(false)
+					if (!isValidEcKey) return null
+					if (requesterUuid == myUUID && !pendingMutualVerifications.containsKey(targetUuid)) return null
 
-					serviceScope.launch {
-						val bridgeNode = nodeDao.getNodeById(bridgeUuid)
-						val isBridgeTrusted =
-							bridgeNode?.trustStatus == "VerifiedSAS" || bridgeNode?.trustStatus == "VerifiedMutual"
+					serviceScope.launch(floodDispatchDispatcher) {
+						floodDispatchMutex.withLock {
+							val bridgeNode = nodeDao.getNodeById(bridgeUuid)
+							val isBridgeTrusted =
+								bridgeNode?.trustStatus == "VerifiedSAS" || bridgeNode?.trustStatus == "VerifiedMutual"
 
-						Log.d(
-							"MeshService",
-							"VerifyResponse from bridge $bridgeUuid: bridgeTrusted=$isBridgeTrusted"
-						)
-						if (isBridgeTrusted && bridgeNode.publicKey != null)
-						{
-							val bridgePubKeyBytes =
-								Base64.decode(bridgeNode.publicKey, Base64.NO_WRAP)
-							val attestationPayload =
-								"NODUS_MV_V1:$requesterUuid:$bridgeUuid:$targetUuid:$targetPubKeyBase64:$respTs".toByteArray(Charsets.UTF_8)
-
-							val isValid = CryptoManager.verifySignature(
-								publicKeyBytes = bridgePubKeyBytes,
-								data = attestationPayload,
-								signatureBytes = signatureBytes
+							Log.d(
+								"MeshService",
+								"VerifyResponse from bridge $bridgeUuid: bridgeTrusted=$isBridgeTrusted"
 							)
-							if (!isValid)
+							if (isBridgeTrusted && bridgeNode.publicKey != null)
 							{
-								Log.w("MeshService", "Invalid MutualVerifyResponse signature for $targetUuid from $bridgeUuid")
-								return@launch
-							}
-							val respKey = "$bridgeUuid:$targetUuid:$requesterUuid"
-							val isNewerResp = synchronized(timestampLock) {
-								val prevRespTs = lastMutualRespTimestamp[respKey] ?: 0L
-								if (respTs <= prevRespTs) false
-								else {
-									lastMutualRespTimestamp[respKey] = respTs
-									true
-								}
-							}
-							if (!isNewerResp) return@launch
+								val bridgePubKeyBytes =
+									Base64.decode(bridgeNode.publicKey, Base64.NO_WRAP)
+								val attestationPayload =
+									"NODUS_MV_V1:$requesterUuid:$bridgeUuid:$targetUuid:$targetPubKeyBase64:$respTs".toByteArray(Charsets.UTF_8)
 
-							if (targetUuid == myUUID)
-							{
-								val existing = nodeDao.getNodeById(requesterUuid)
-								val alreadyVerified = existing?.trustStatus == "VerifiedSAS" || existing?.trustStatus == "VerifiedMutual"
-								if (!alreadyVerified && !pendingMutualVerifications.containsKey(requesterUuid))
+								val isValid = CryptoManager.verifySignature(
+									publicKeyBytes = bridgePubKeyBytes,
+									data = attestationPayload,
+									signatureBytes = signatureBytes
+								)
+								if (!isValid)
 								{
-									delay(600L.milliseconds)
-									verifyPeer(requesterUuid)
+									Log.w("MeshService", "Invalid MutualVerifyResponse signature for $targetUuid from $bridgeUuid")
+									return@withLock
 								}
-								return@launch
-							}
+								val respKey = "$bridgeUuid:$targetUuid:$requesterUuid"
+								val isNewerResp = synchronized(timestampLock) {
+									val prevRespTs = lastMutualRespTimestamp[respKey] ?: 0L
+									if (respTs <= prevRespTs) false
+									else {
+										lastMutualRespTimestamp[respKey] = respTs
+										true
+									}
+								}
+								if (!isNewerResp) return@withLock
 
-							if (pendingMutualVerifications.remove(targetUuid)?.also { it.cancel() } == null) return@launch
-							val existingTarget = nodeDao.getNodeById(targetUuid)
-							if (existingTarget?.trustStatus == "VerifiedSAS" || existingTarget?.trustStatus == "VerifiedMutual")
-							{
-								Log.w("MeshService", "Ignoring MutualVerifyResponse for already verified $targetUuid")
-								return@launch
-							}
-							val insertedId = nodeDao.insertNodeIfAbsent(
-								NodeEntity(
-									nodeId = targetUuid,
-									displayName = getPeerLabel(targetUuid),
-									publicKey = targetPubKeyBase64,
-									trustStatus = "VerifiedMutual",
-									lastSeen = System.currentTimeMillis()
-								)
-							)
-							if (insertedId == -1L) return@launch
-							verifiedNodes.add(targetUuid)
-							connectedEndpoints.entries.firstOrNull { (ep, u) ->
-								u == targetUuid && ep !in authenticatedEndpoints && ep !in authInProgress }?.key?.let { openEp ->
-									sendAuthChallenge(openEp)
+								if (targetUuid == myUUID)
+								{
+									val existing = nodeDao.getNodeById(requesterUuid)
+									val alreadyVerified = existing?.trustStatus == "VerifiedSAS" || existing?.trustStatus == "VerifiedMutual"
+									if (!alreadyVerified && !pendingMutualVerifications.containsKey(requesterUuid))
+									{
+										serviceScope.launch {
+											delay(600L.milliseconds)
+											verifyPeer(requesterUuid)
+										}
+									}
+									return@withLock
 								}
-							PeerRepository.addOrUpdatePeer(
-								Peer(
-									getPeerLabel(targetUuid),
-									targetUuid,
-									true,
-									2
+
+								if (pendingMutualVerifications.remove(targetUuid)?.also { it.cancel() } == null) return@withLock
+								val existingTarget = nodeDao.getNodeById(targetUuid)
+								if (existingTarget?.trustStatus == "VerifiedSAS" || existingTarget?.trustStatus == "VerifiedMutual")
+								{
+									Log.w("MeshService", "Ignoring MutualVerifyResponse for already verified $targetUuid")
+									return@withLock
+								}
+								val insertedId = nodeDao.insertNodeIfAbsent(
+									NodeEntity(
+										nodeId = targetUuid,
+										displayName = getPeerLabel(targetUuid),
+										publicKey = targetPubKeyBase64,
+										trustStatus = "VerifiedMutual",
+										lastSeen = System.currentTimeMillis()
+									)
 								)
-							)
-							PeerRepository.setPeerVerified(targetUuid, true)
-							showMutualVerificationNotification(targetUuid, bridgeUuid)
-							Log.d("MeshService", "Mutually verified $targetUuid via bridge $bridgeUuid")
-							ratchetLockFor(targetUuid).withLock {
-								initiateMultiHopKeyExchange(targetUuid)
+								if (insertedId == -1L) return@withLock
+								verifiedNodes.add(targetUuid)
+								connectedEndpoints.entries.firstOrNull { (ep, u) ->
+									u == targetUuid && ep !in authenticatedEndpoints && ep !in authInProgress }?.key?.let { openEp ->
+										serviceScope.launch {
+											delay(2500L.milliseconds)
+											val shouldChallenge = synchronized(authStateLock) {
+												connectedEndpoints[openEp] == targetUuid &&
+													openEp !in authenticatedEndpoints &&
+													openEp !in authInProgress
+											}
+											if (shouldChallenge)
+											{
+												sendAuthChallenge(openEp)
+											}
+										}
+									}
+								val hops = if (connectedEndpoints.containsValue(targetUuid)) 1 else 2
+								PeerRepository.addOrUpdatePeer(
+									Peer(
+										getPeerLabel(targetUuid),
+										targetUuid,
+										true,
+										hops
+									)
+								)
+								PeerRepository.setPeerVerified(targetUuid, true)
+								showMutualVerificationNotification(targetUuid, bridgeUuid)
+								Log.d("MeshService", "Mutually verified $targetUuid via bridge $bridgeUuid")
+								ratchetLockFor(targetUuid).withLock {
+									initiateMultiHopKeyExchange(targetUuid)
+								}
 							}
 						}
 					}
@@ -1689,124 +1923,136 @@ class MeshService : Service()
 				catch (_: BufferUnderflowException)
 				{
 					Log.w("MeshService", "Malformed MutualVerifyResponse packet dropped")
+					null
 				}
 			}
 
 			PayloadType.MultiHopKeyExchange -> {
-				if (innerBody.size < 15) return
+				if (innerBody.size < 15) return null
 
 				val buf = ByteBuffer.wrap(innerBody)
-				val isReply = buf.get() == 1.toByte()
+				val replyByte = buf.get()
+				if (replyByte != 0.toByte() && replyByte != 1.toByte()) return null
+				val isReply = replyByte == 1.toByte()
 				val timestamp = buf.long
 				val senderLen = buf.short.toInt() and 0xFFFF
-				if (buf.remaining() < senderLen + 2) return
+				if (buf.remaining() < senderLen + 2) return null
 
 				val senderUuid = ByteArray(senderLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 				val targetLen = buf.short.toInt() and 0xFFFF
-				if (buf.remaining() < targetLen + 2) return
+				if (buf.remaining() < targetLen + 2) return null
 
 				val targetUuid = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
-				if (targetUuid != myUUID) return
-				if (runCatching { UUID.fromString(senderUuid) }.isFailure) return
+				if (targetUuid != myUUID || senderUuid == myUUID || !isCanonicalUuid(senderUuid)) return null
 
 				val ephLen = buf.short.toInt() and 0xFFFF
-				if (buf.remaining() < ephLen) return
+				if (buf.remaining() < ephLen) return null
 
 				val peerEphPub = ByteArray(ephLen).also { buf.get(it) }
 				val signatureBytes = ByteArray(buf.remaining()).also { buf.get(it) }
 
-				serviceScope.launch {
-					val senderNode = nodeDao.getNodeById(senderUuid)
-					val isTrusted = senderNode?.trustStatus == "VerifiedMutual" ||
-					senderNode?.trustStatus == "VerifiedSAS"
-					if (!isTrusted || senderNode.publicKey == null) return@launch
-					val senderPubKeyBytes = Base64.decode(senderNode.publicKey, Base64.NO_WRAP)
-					val signedData = "$senderUuid:$myUUID:$timestamp:".toByteArray(Charsets.UTF_8) + peerEphPub
-					val isValid = CryptoManager.verifySignature(
-						publicKeyBytes = senderPubKeyBytes,
-						data = signedData,
-						signatureBytes = signatureBytes
-					)
-					if (!isValid)
-					{
-						Log.w("MeshService", "Invalid MultiHopKeyExchange signature from $senderUuid")
-						return@launch
-					}
-
-					ratchetLockFor(senderUuid).withLock {
-						val prevTs = lastMultiHopTimestamp[senderUuid] ?: 0L
-						if (timestamp <= prevTs)
+				serviceScope.launch(floodDispatchDispatcher) {
+					floodDispatchMutex.withLock {
+						val senderNode = nodeDao.getNodeById(senderUuid)
+						val isTrusted = senderNode?.trustStatus == "VerifiedMutual" ||
+						senderNode?.trustStatus == "VerifiedSAS"
+						if (!isTrusted || senderNode.publicKey == null) return@withLock
+						val senderPubKeyBytes = Base64.decode(senderNode.publicKey, Base64.NO_WRAP)
+						val signedData = "NODUS_MHKEX_V1:$senderUuid:$myUUID:$timestamp:".toByteArray(Charsets.UTF_8) +
+							byteArrayOf(replyByte) + peerEphPub
+						val isValid = CryptoManager.verifySignature(
+							publicKeyBytes = senderPubKeyBytes,
+							data = signedData,
+							signatureBytes = signatureBytes
+						)
+						if (!isValid)
 						{
-							Log.w("MeshService", "Replayed or stale MultiHopKeyExchange from $senderUuid")
+							Log.w("MeshService", "Invalid MultiHopKeyExchange signature from $senderUuid")
 							return@withLock
 						}
 
-						val existingState = secureKeyStore.getRatchetState(senderUuid)
-						if (existingState != null)
-						{
-							if (isReply || myUUID < senderUuid)
+						ratchetLockFor(senderUuid).withLock {
+							val prevTs = lastMultiHopTimestamp[senderUuid] ?: 0L
+							if (timestamp <= prevTs)
 							{
-								Log.d("MeshService", "Ignoring MultiHopKeyExchange for $senderUuid; ratchet already active")
+								Log.w("MeshService", "Replayed or stale MultiHopKeyExchange from $senderUuid")
 								return@withLock
 							}
-							if (existingState.recvCount == 0 && existingState.prevChainLen == 0 &&
-								existingState.dhrPublic.contentEquals(peerEphPub)
+
+							val existingState = secureKeyStore.getRatchetState(senderUuid)
+							if (existingState != null)
+							{
+								val matchesInitialExchange = !isReply &&
+									existingState.recvCount == 0 &&
+									existingState.prevChainLen == 0 &&
+									existingState.dhrPublic.contentEquals(peerEphPub)
+								if (matchesInitialExchange && (existingState.sendCount == 0 || myUUID > senderUuid))
+								{
+									lastMultiHopTimestamp[senderUuid] = timestamp
+									sendMultiHopKeyExchangePacket(senderUuid, isReply = true, ephPubBytes = existingState.dhsPublic)
+									return@withLock
+								}
+								val needsFreshReinit = matchesInitialExchange && myUUID < senderUuid && existingState.sendCount > 0
+								if (!needsFreshReinit)
+								{
+									if (isReply || (myUUID < senderUuid && existingState.initializedFromReply))
+									{
+										Log.d("MeshService", "Ignoring MultiHopKeyExchange for $senderUuid; ratchet already active")
+										return@withLock
+									}
+									val hasTraffic = existingState.sendCount > 0 || existingState.recvCount > 0 || existingState.prevChainLen > 0
+									if (hasTraffic)
+									{
+										Log.d("MeshService", "Ignoring MultiHopKeyExchange for $senderUuid; ratchet has traffic")
+										return@withLock
+									}
+								}
+							}
+
+							if (existingState == null && !isReply && multiHopLocalKeyPairs.containsKey(senderUuid) && myUUID < senderUuid)
+							{
+								multiHopLocalKeyPairs[senderUuid]?.let { existingPair ->
+									sendMultiHopKeyExchangePacket(senderUuid, isReply = false, ephPubBytes = existingPair.public.encoded)
+								}
+								return@withLock
+							}
+
+							val myKeyPair = if (isReply)
+							{
+								multiHopLocalKeyPairs[senderUuid] ?: return@withLock
+							}
+							else
+							{
+								CryptoManager.generateEcKeyPair()
+							}
+
+							val sharedSecret = try
+							{
+								CryptoManager.deriveSharedSecret(myKeyPair.private, peerEphPub)
+							}
+							catch (e: Exception)
+							{
+								Log.w("MeshService", "Invalid MultiHopKeyExchange key from $senderUuid: ${e.message}")
+								return@withLock
+							}
+							val state = CryptoManager.initRatchetSymmetric(
+								sharedSecret = sharedSecret,
+								myInitialEcdhKeyPair = myKeyPair,
+								peerInitialEcdhPub = peerEphPub,
+								isLexicographicallySmaller = myUUID < senderUuid,
+								initializedFromReply = isReply
 							)
+							if (secureKeyStore.storeRatchetState(senderUuid, state))
 							{
 								lastMultiHopTimestamp[senderUuid] = timestamp
-								sendMultiHopKeyExchangePacket(senderUuid, isReply = true, ephPubBytes = existingState.dhsPublic)
-								return@withLock
+								multiHopLocalKeyPairs.remove(senderUuid)
+								if (!isReply)
+								{
+									sendMultiHopKeyExchangePacket(senderUuid, isReply = true, ephPubBytes = myKeyPair.public.encoded)
+								}
 							}
-							val hasTraffic = existingState.sendCount > 0 || existingState.recvCount > 0 || existingState.prevChainLen > 0
-							if (hasTraffic)
-							{
-								Log.d("MeshService", "Ignoring MultiHopKeyExchange for $senderUuid; ratchet has traffic")
-								return@withLock
-							}
+							Log.d("MeshService", "Initialized multi-hop ratchet state with $senderUuid")
 						}
-
-						if (!isReply && multiHopLocalKeyPairs.containsKey(senderUuid) && myUUID < senderUuid)
-						{
-							multiHopLocalKeyPairs[senderUuid]?.let { existingPair ->
-								sendMultiHopKeyExchangePacket(senderUuid, isReply = false, ephPubBytes = existingPair.public.encoded)
-							}
-							return@withLock
-						}
-
-						val myKeyPair = if (isReply)
-						{
-							multiHopLocalKeyPairs[senderUuid] ?: return@withLock
-						}
-						else
-						{
-							CryptoManager.generateEcKeyPair()
-						}
-
-						val sharedSecret = try
-						{
-							CryptoManager.deriveSharedSecret(myKeyPair.private, peerEphPub)
-						}
-						catch (e: Exception)
-						{
-							Log.w("MeshService", "Invalid MultiHopKeyExchange key from $senderUuid: ${e.message}")
-							return@withLock
-						}
-						val state = CryptoManager.initRatchetSymmetric(
-							sharedSecret = sharedSecret,
-							myInitialEcdhKeyPair = myKeyPair,
-							peerInitialEcdhPub = peerEphPub,
-							isLexicographicallySmaller = myUUID < senderUuid
-						)
-						if (secureKeyStore.storeRatchetState(senderUuid, state))
-						{
-							lastMultiHopTimestamp[senderUuid] = timestamp
-							multiHopLocalKeyPairs.remove(senderUuid)
-							if (!isReply)
-							{
-								sendMultiHopKeyExchangePacket(senderUuid, isReply = true, ephPubBytes = myKeyPair.public.encoded)
-							}
-						}
-						Log.d("MeshService", "Initialized multi-hop ratchet state with $senderUuid")
 					}
 				}
 			}
@@ -1814,70 +2060,77 @@ class MeshService : Service()
 			PayloadType.ChatMessage -> {
 				val (msgUuid, senderUuid, ratchetPacket) = try
 				{
-					if (innerBody.size < 20) return
+					if (innerBody.size < 20) return null
 					val buf = ByteBuffer.wrap(innerBody)
 					val id = UUID(buf.long, buf.long)
 					val senderLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < senderLen + 2) return
+					if (buf.remaining() < senderLen + 2) return null
 					val sender = ByteArray(senderLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 					val targetLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < targetLen) return
+					if (buf.remaining() < targetLen) return null
 					val target = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
-					if (target != myUUID) return
+					if (target != myUUID) return null
 					Triple(id, sender, ByteArray(buf.remaining()).also { buf.get(it) })
 				}
 				catch (_: BufferUnderflowException)
 				{
 					Log.w("MeshService", "Malformed ChatMessage dropped")
-					return
+					return null
 				}
 
 				val msgIdStr = msgUuid.toString()
-				if (runCatching { UUID.fromString(senderUuid) }.isFailure) return
-				serviceScope.launch {
-					val isVerifiedSender = senderUuid in verifiedNodes || nodeDao.getNodeById(senderUuid)?.let {
-						it.trustStatus == "VerifiedSAS" || it.trustStatus == "VerifiedMutual"
-					} == true
-					if (!isVerifiedSender) return@launch
-					verifiedNodes.add(senderUuid)
-					ratchetLockFor(senderUuid).withLock {
-						val alreadySeen = synchronized(seenMessageIds) { seenMessageIds.containsKey(msgIdStr) }
-						if (alreadySeen) return@withLock
+				if (senderUuid == myUUID || !isCanonicalUuid(senderUuid)) return null
+				serviceScope.launch(floodDispatchDispatcher) {
+					floodDispatchMutex.withLock {
+						val isVerifiedSender = senderUuid in verifiedNodes || nodeDao.getNodeById(senderUuid)?.let {
+							it.trustStatus == "VerifiedSAS" || it.trustStatus == "VerifiedMutual"
+						} == true
+						if (!isVerifiedSender) return@withLock
+						verifiedNodes.add(senderUuid)
+						ratchetLockFor(senderUuid).withLock {
+							val alreadySeen = synchronized(seenMessageIds) { seenMessageIds.containsKey(msgIdStr) }
+							if (alreadySeen) return@withLock
 
-						val currentState = secureKeyStore.getRatchetState(senderUuid) ?: return@withLock
-						try
-						{
-							val aad = "$msgIdStr:$senderUuid:$myUUID".toByteArray(Charsets.UTF_8)
-							val (updatedState, decryptedText) = CryptoManager.ratchetDecrypt(currentState, ratchetPacket, aad)
-							if (!secureKeyStore.storeRatchetState(senderUuid, updatedState))
+							val currentState = secureKeyStore.getRatchetState(senderUuid) ?: return@withLock
+							try
 							{
-								Log.e("MeshService", "Failed to persist ratchet state for $senderUuid; dropping message")
-								return@withLock
-							}
-							synchronized(seenMessageIds) { seenMessageIds[msgIdStr] = true }
-							messageDao.insertMessage(
-								MessageEntity(
-									msgIdStr,
-									senderUuid,
-									myUUID,
-									decryptedText,
-									System.currentTimeMillis(),
-									"DELIVERED"
+								val aad = "$msgIdStr:$senderUuid:$myUUID".toByteArray(Charsets.UTF_8)
+								val (updatedState, decryptedText) = CryptoManager.ratchetDecrypt(currentState, ratchetPacket, aad)
+								if (decryptedText.length > CryptoManager.CHAR_LIMIT)
+								{
+									Log.w("MeshService", "Rejected oversized ChatMessage (${decryptedText.length} chars) from $senderUuid")
+									return@withLock
+								}
+								if (!secureKeyStore.storeRatchetState(senderUuid, updatedState))
+								{
+									Log.e("MeshService", "Failed to persist ratchet state for $senderUuid; dropping message")
+									return@withLock
+								}
+								synchronized(seenMessageIds) { seenMessageIds[msgIdStr] = true }
+								messageDao.insertMessage(
+									MessageEntity(
+										msgIdStr,
+										senderUuid,
+										myUUID,
+										decryptedText,
+										System.currentTimeMillis(),
+										"DELIVERED"
+									)
 								)
-							)
-							if (PeerRepository.activeChatPeerUuid != senderUuid)
-							{
-								val senderName = PeerRepository.peers.value.firstOrNull { it.uuid == senderUuid }
-									?.displayName?.takeUnless { it.startsWith("Node-") }
-									?: nodeDao.getNodeById(senderUuid)?.displayName
-									?: "Node-${senderUuid.take(5)}"
+								if (PeerRepository.activeChatPeerUuid != senderUuid)
+								{
+									val senderName = PeerRepository.peers.value.firstOrNull { it.uuid == senderUuid }
+										?.displayName?.takeUnless { it.startsWith("Node-") }
+										?: nodeDao.getNodeById(senderUuid)?.displayName
+										?: "Node-${senderUuid.take(5)}"
 									showIncomingMessageNotification(senderUuid, senderName, decryptedText)
+								}
+								sendChatAck(senderUuid, msgUuid)
 							}
-							sendChatAck(senderUuid, msgUuid)
-						}
-						catch (e: Exception)
-						{
-							Log.e("MeshService", "Ratchet decryption failed from $senderUuid: ${e.message}")
+							catch (e: Exception)
+							{
+								Log.e("MeshService", "Ratchet decryption failed from $senderUuid: ${e.message}")
+							}
 						}
 					}
 				}
@@ -1886,50 +2139,55 @@ class MeshService : Service()
 			PayloadType.ChatAck -> {
 				val parsed = try
 				{
-					if (innerBody.size < 22) return
+					if (innerBody.size < 22) return null
 					val buf = ByteBuffer.wrap(innerBody)
 					val id = UUID(buf.long, buf.long)
 					val senderLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < senderLen + 4) return
+					if (buf.remaining() < senderLen + 4) return null
 					val sender = ByteArray(senderLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 					val targetLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < targetLen + 2) return
+					if (buf.remaining() < targetLen + 2) return null
 					val target = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 					val sigLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < sigLen) return
+					if (buf.remaining() < sigLen) return null
 					val sig = ByteArray(sigLen).also { buf.get(it) }
+					if (buf.hasRemaining()) return null
 					arrayOf(id, sender, target, sig)
 				}
 				catch (_: BufferUnderflowException)
 				{
 					Log.w("MeshService", "Malformed ChatAck dropped")
-					return
+					return null
 				}
 				val msgUuid = parsed[0] as UUID
 				val senderUuid = parsed[1] as String
 				val targetUuid = parsed[2] as String
 				val sigBytes = parsed[3] as ByteArray
-				if (targetUuid == myUUID)
+				if (targetUuid == myUUID && senderUuid != myUUID && isCanonicalUuid(senderUuid))
 				{
-					serviceScope.launch {
-						val senderNode = nodeDao.getNodeById(senderUuid)
-						val isTrusted = senderNode?.trustStatus == "VerifiedSAS" || senderNode?.trustStatus == "VerifiedMutual"
-						val pubKeyB64 = senderNode?.publicKey
-						if (!isTrusted || pubKeyB64 == null) return@launch
-						val pubKeyBytes = runCatching { Base64.decode(pubKeyB64, Base64.NO_WRAP) }.getOrNull() ?: return@launch
-						val signedData = "$msgUuid:$senderUuid:$myUUID".toByteArray(Charsets.UTF_8)
-						if (!CryptoManager.verifySignature(pubKeyBytes, signedData, sigBytes))
-						{
-							Log.w("MeshService", "Invalid ChatAck signature from $senderUuid")
-							return@launch
+					val job = serviceScope.launch(floodDispatchDispatcher) {
+						floodDispatchMutex.withLock {
+							val senderNode = nodeDao.getNodeById(senderUuid)
+							val isTrusted = senderNode?.trustStatus == "VerifiedSAS" || senderNode?.trustStatus == "VerifiedMutual"
+							val pubKeyB64 = senderNode?.publicKey
+							if (!isTrusted || pubKeyB64 == null) return@withLock
+							val pubKeyBytes = runCatching { Base64.decode(pubKeyB64, Base64.NO_WRAP) }.getOrNull() ?: return@withLock
+							val signedData = "$msgUuid:$senderUuid:$myUUID".toByteArray(Charsets.UTF_8)
+							if (!CryptoManager.verifySignature(pubKeyBytes, signedData, sigBytes))
+							{
+								Log.w("MeshService", "Invalid ChatAck signature from $senderUuid")
+								return@withLock
+							}
+							messageDao.updateMessageStatus(msgUuid.toString(), senderUuid, "DELIVERED")
 						}
-						messageDao.updateMessageStatus(msgUuid.toString(), senderUuid, "DELIVERED")
 					}
 					Log.d("MeshService", "Received delivery ACK from $senderUuid for $msgUuid")
+					job
 				}
+				else null
 			}
 
-			else -> Unit
+			else -> null
 		}
 	}
 
@@ -2028,7 +2286,4 @@ class MeshService : Service()
 		val packet = byteArrayOf(PayloadType.VerifyChallenge.code) + nonce
 		connectionsClient.sendPayload(endpointId, Payload.fromBytes(packet))
 	}
-
-	private fun sanitizeDisplayName(raw: String): String? =
-		raw.replace(CONTROL_CHARS, "").trim().take(MAX_DISPLAY_NAME_LEN).ifBlank { null }
 }

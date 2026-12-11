@@ -27,7 +27,8 @@ data class RatchetState(
 	val recvCount: Int = 0,
 	val prevChainLen: Int = 0,
 	val needsDhRatchet: Boolean = false,
-	val skippedKeys: MutableMap<String, ByteArray> = mutableMapOf()
+	val skippedKeys: MutableMap<String, ByteArray> = mutableMapOf(),
+	val initializedFromReply: Boolean = false
 ) {
 	override fun equals(other: Any?): Boolean {
 		if (this === other) return true
@@ -39,6 +40,7 @@ data class RatchetState(
 		if (recvCount != other.recvCount) return false
 		if (prevChainLen != other.prevChainLen) return false
 		if (needsDhRatchet != other.needsDhRatchet) return false
+		if (initializedFromReply != other.initializedFromReply) return false
 		if (!dhsPrivate.contentEquals(other.dhsPrivate)) return false
 		if (!dhsPublic.contentEquals(other.dhsPublic)) return false
 		if (!dhrPublic.contentEquals(other.dhrPublic)) return false
@@ -56,6 +58,7 @@ data class RatchetState(
 		result = 31 * result + recvCount
 		result = 31 * result + prevChainLen
 		result = 31 * result + needsDhRatchet.hashCode()
+		result = 31 * result + initializedFromReply.hashCode()
 		result = 31 * result + dhsPrivate.contentHashCode()
 		result = 31 * result + dhsPublic.contentHashCode()
 		result = 31 * result + (dhrPublic?.contentHashCode() ?: 0)
@@ -227,7 +230,8 @@ object CryptoManager
 		sharedSecret: ByteArray,
 		myInitialEcdhKeyPair: KeyPair,
 		peerInitialEcdhPub: ByteArray,
-		isLexicographicallySmaller: Boolean
+		isLexicographicallySmaller: Boolean,
+		initializedFromReply: Boolean = false
 	): RatchetState
 	{
 		val derived = hkdfSha256(ByteArray(32), sharedSecret, "NodusRatchetInit".toByteArray(), 96)
@@ -242,7 +246,8 @@ object CryptoManager
 			rootKey = rk,
 			sendChainKey = if (isLexicographicallySmaller) chainSmallToLarge else chainLargeToSmall,
 			recvChainKey = if (isLexicographicallySmaller) chainLargeToSmall else chainSmallToLarge,
-			needsDhRatchet = isLexicographicallySmaller
+			needsDhRatchet = isLexicographicallySmaller,
+			initializedFromReply = initializedFromReply
 		)
 	}
 
