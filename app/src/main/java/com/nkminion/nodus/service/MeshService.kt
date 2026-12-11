@@ -76,6 +76,9 @@ class MeshService : Service()
 		private const val CHAT_BURST_WINDOW_MS = 1000L
 		private const val BEACON_INTERVAL_MS = 15000L
 		private const val STALE_PEER_TIMEOUT_MS = 40000L
+		private const val MAX_DISPLAY_NAME_LEN = 64
+		private const val MAX_TRACKED_PEERS = 50
+		private val CONTROL_CHARS = Regex("\\p{Cntrl}")
 	}
 	private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
 		Log.e("MeshService", "Uncaught coroutine exception: ${throwable.message}", throwable)
@@ -510,7 +513,8 @@ class MeshService : Service()
 						peerIdentityPublicKey,
 						Base64.NO_WRAP
 					)
-					pendingPeerIdentities[peerUUID] = peerName to publicKeyBase64
+					val safePeerName = sanitizeDisplayName(peerName) ?: "Node-${peerUUID.take(5)}"
+					pendingPeerIdentities[peerUUID] = safePeerName to publicKeyBase64
 
 					if (peerUUID in confirmedSasPeers)
 					{
@@ -519,7 +523,7 @@ class MeshService : Service()
 							connectionsClient.sendPayload(endpointId, Payload.fromBytes(buildIdentityPacket(sessionKey)))
 							markIdentitySent(endpointId)
 						}
-						completeSasVerification(peerUUID, endpointId, peerName, publicKeyBase64)
+						completeSasVerification(peerUUID, endpointId, safePeerName, publicKeyBase64)
 					}
 
 					Log.d("MeshService", "Received identity announce from $peerUUID ($peerName)")
@@ -1233,7 +1237,7 @@ class MeshService : Service()
 				val timestamp = parsed[0] as Long
 				val senderUuid = parsed[1] as String
 				val rawName = parsed[2] as String
-				val beaconName = rawName.ifBlank { null }
+				val beaconName = sanitizeDisplayName(rawName)
 				val sigBytes = parsed[3] as ByteArray
 				if (senderUuid == myUUID || runCatching { UUID.fromString(senderUuid) }.isFailure) return
 				if (senderUuid in connectedEndpoints.values || senderUuid in discoveredEndpoints.values) return
@@ -1253,14 +1257,25 @@ class MeshService : Service()
 						}
 						lastBeaconTimestamp[senderUuid] = timestamp
 					}
+					else if (!peerLastSeen.containsKey(senderUuid) && peerLastSeen.size >= MAX_TRACKED_PEERS)
+					{
+						return@launch
+					}
 					peerLastSeen[senderUuid] = System.currentTimeMillis()
 
 					val isVerified = savedNode?.let {
 						it.trustStatus == "VerifiedSAS" || it.trustStatus == "VerifiedMutual"
 					} ?: false
 
-					val existingName = savedNode?.displayName?: PeerRepository.peers.value.firstOrNull { it.uuid == senderUuid }?.displayName
-					val resolvedName = beaconName ?: existingName ?: "Node-${senderUuid.take(5)}"
+					val existingPeerName = PeerRepository.peers.value.firstOrNull { it.uuid == senderUuid }?.displayName
+					val resolvedName = if (savedNode != null)
+					{
+						beaconName ?: savedNode.displayName ?: "Node-${senderUuid.take(5)}"
+					}
+					else
+					{
+						existingPeerName ?: beaconName ?: "Node-${senderUuid.take(5)}"
+					}
 
 					PeerRepository.addOrUpdatePeer(
 						Peer(
@@ -1742,4 +1757,7 @@ class MeshService : Service()
 		val packet = byteArrayOf(PayloadType.VerifyChallenge.code) + nonce
 		connectionsClient.sendPayload(endpointId, Payload.fromBytes(packet))
 	}
+
+	private fun sanitizeDisplayName(raw: String): String? =
+		raw.replace(CONTROL_CHARS, "").trim().take(MAX_DISPLAY_NAME_LEN).ifBlank { null }
 }

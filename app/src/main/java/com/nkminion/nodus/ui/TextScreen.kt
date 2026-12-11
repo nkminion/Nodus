@@ -38,6 +38,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -126,8 +127,9 @@ fun MessageInputBar(
 	peerName: String,
 	onValueChange: (String) -> Unit,
 	onSendClick: () -> Unit,
-	isSending: Boolean = false,
-	modifier: Modifier = Modifier
+	modifier: Modifier = Modifier,
+	isSending: Boolean = false
+
 ) {
 	Surface(
 		tonalElevation = 2.dp,
@@ -253,12 +255,16 @@ fun TextScreenContent(
 							Text(
 								text = activePeer.displayName,
 								style = MaterialTheme.typography.bodyLarge,
-								color = MaterialTheme.colorScheme.onSurface
+								color = MaterialTheme.colorScheme.onSurface,
+								maxLines = 1,
+								overflow = TextOverflow.Ellipsis
 							)
 							Text(
 								text = activePeer.uuid,
 								style = MaterialTheme.typography.bodySmall,
-								color = MaterialTheme.colorScheme.onSurfaceVariant
+								color = MaterialTheme.colorScheme.onSurfaceVariant,
+								maxLines = 1,
+								overflow = TextOverflow.Ellipsis
 							)
 						}
 					}
