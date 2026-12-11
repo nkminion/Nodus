@@ -119,7 +119,7 @@ fun AppNavigation(
 		AlertDialog(
 			containerColor = MaterialTheme.colorScheme.primaryContainer,
 			onDismissRequest = {
-				MeshService.instance?.rejectSasVerification(sasState.peerUuid)
+				MeshService.instance?.rejectSasVerification(sasState.peerUuid, sasState.endpointId)
 			},
 			title = { Text("Compare Security Code") },
 			text = {
@@ -159,7 +159,7 @@ fun AppNavigation(
 			confirmButton = {
 				TextButton(
 					onClick = {
-						MeshService.instance?.confirmSasVerification(sasState.peerUuid)
+						MeshService.instance?.confirmSasVerification(sasState.peerUuid, sasState.endpointId)
 					}
 				) {
 					Text("Matches", color = MaterialTheme.colorScheme.onSurface)
@@ -168,7 +168,7 @@ fun AppNavigation(
 			dismissButton = {
 				TextButton(
 					onClick = {
-						MeshService.instance?.rejectSasVerification(sasState.peerUuid)
+						MeshService.instance?.rejectSasVerification(sasState.peerUuid, sasState.endpointId)
 					}
 				) {
 					Text("Mismatch / Cancel", color = MaterialTheme.colorScheme.error)

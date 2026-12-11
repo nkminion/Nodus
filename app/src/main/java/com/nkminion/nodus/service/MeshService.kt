@@ -43,6 +43,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -119,6 +120,7 @@ class MeshService : Service()
 	private val peerLastSeen = ConcurrentHashMap<String, Long>()
 	private val localKeyPairs = ConcurrentHashMap<String, KeyPair>()
 	private val activeSasKeyPairs = ConcurrentHashMap<String, KeyPair>()
+	private val activeSasEndpoints = ConcurrentHashMap<String, String>()
 	private val lastKeyExchangeTime = ConcurrentHashMap<String, Long>()
 	private val multiHopLocalKeyPairs = ConcurrentHashMap<String, KeyPair>()
 	private val lastBeaconTimestamp = ConcurrentHashMap<String, Long>()
@@ -405,6 +407,11 @@ class MeshService : Service()
 								Log.w("MeshService", "Ignored unsolicited KeyExchange while SAS dialog is active")
 								return@launch
 							}
+							if (localKeyPairs.containsKey(endpointId))
+							{
+								if (myUUID < peerUUID) return@launch
+								localKeyPairs.remove(endpointId)
+							}
 							val now = System.currentTimeMillis()
 							val lastKex = lastKeyExchangeTime[endpointId] ?: 0L
 							if (now - lastKex < 5000L)
@@ -413,6 +420,10 @@ class MeshService : Service()
 								return@launch
 							}
 							lastKeyExchangeTime[endpointId] = now
+						}
+						else if (PeerRepository.activeSasVerification.value != null)
+						{
+							return@launch
 						}
 
 						confirmedSasPeers.remove(peerUUID)
@@ -444,6 +455,8 @@ class MeshService : Service()
 							Log.w("MeshService", "Invalid KeyExchange public key from $peerUUID: ${e.message}")
 							return@launch
 						}
+						if (connectedEndpoints[endpointId] != peerUUID) return@launch
+						activeSasEndpoints[peerUUID] = endpointId
 						activeSasKeyPairs[peerUUID] = myKeyPair
 						activeSessionKeys[peerUUID] = sessionKey
 						pendingPeerIdentityKeys[peerUUID] = peerIdPubBytes
@@ -527,6 +540,7 @@ class MeshService : Service()
 				}
 				PayloadType.IdentityAnnounce -> {
 					val peerUUID = connectedEndpoints[endpointId] ?: return
+					if (activeSasEndpoints[peerUUID] != endpointId) return
 					val sessionKey = activeSessionKeys[peerUUID] ?: return
 					val expectedIdPub = pendingPeerIdentityKeys[peerUUID] ?: return
 					if (body.size < 36) return // 2B keyLen + 2B nameLen + 32B HMAC
@@ -880,31 +894,30 @@ class MeshService : Service()
 		connectionsClient.sendPayload(endpointId, Payload.fromBytes(packet))
 	}
 
-	fun confirmSasVerification(peerUuid: String) {
+	fun confirmSasVerification(peerUuid: String, endpointId: String) {
 		val sessionKey = activeSessionKeys[peerUuid]
-		if (sessionKey != null) {
+		if (sessionKey != null && activeSasEndpoints[peerUuid] == endpointId && connectedEndpoints[endpointId] == peerUuid) {
 			confirmedSasPeers.add(peerUuid)
 			PeerRepository.clearSasVerification()
 
-			val endpointId = connectedEndpoints.entries.firstOrNull { it.value == peerUuid }?.key
-			if (endpointId != null) {
-				serviceScope.launch {
-					if (!hasSentIdentityTo(endpointId)) {
-						connectionsClient.sendPayload(
-							endpointId,
-							Payload.fromBytes(buildIdentityPacket(sessionKey))
-						)
-						markIdentitySent(endpointId)
-					}
-					completeSasVerification(peerUuid, endpointId)
+			serviceScope.launch {
+				if (!hasSentIdentityTo(endpointId)) {
+					connectionsClient.sendPayload(
+						endpointId,
+						Payload.fromBytes(buildIdentityPacket(sessionKey))
+					)
+					markIdentitySent(endpointId)
 				}
+				completeSasVerification(peerUuid, endpointId)
 			}
 		}
 	}
 
 	private fun completeSasVerification(peerUuid: String, endpointId: String)
 	{
+		if (activeSasEndpoints[peerUuid] != endpointId) return
 		val (peerName, publicKeyBase64) = pendingPeerIdentities.remove(peerUuid) ?: return
+		activeSasEndpoints.remove(peerUuid, endpointId)
 		pendingPeerIdentityKeys.remove(peerUuid)
 		val sessionKey = activeSessionKeys.remove(peerUuid) ?: return
 		val myKeyPair = activeSasKeyPairs.remove(peerUuid) ?: return
@@ -920,6 +933,7 @@ class MeshService : Service()
 				)
 				if (!secureKeyStore.storeRatchetState(peerUuid, state))
 				{
+					confirmedSasPeers.remove(peerUuid)
 					Log.e("MeshService", "Failed to store initial SAS ratchet state for $peerUuid")
 					return@launch
 				}
@@ -945,18 +959,17 @@ class MeshService : Service()
 		}
 	}
 
-	fun rejectSasVerification(peerUuid: String)
+	fun rejectSasVerification(peerUuid: String, endpointId: String)
 	{
+		activeSasEndpoints.remove(peerUuid, endpointId)
 		activeSessionKeys.remove(peerUuid)
 		activeSasKeyPairs.remove(peerUuid)
 		peerEcdhPublicKeys.remove(peerUuid)
 		confirmedSasPeers.remove(peerUuid)
 		pendingPeerIdentities.remove(peerUuid)
 		pendingPeerIdentityKeys.remove(peerUuid)
-		connectedEndpoints.entries.firstOrNull { it.value == peerUuid }?.key?.let { epId ->
-			localKeyPairs.remove(epId)
-			sentIdentities.remove(epId)
-		}
+		localKeyPairs.remove(endpointId)
+		sentIdentities.remove(endpointId)
 		PeerRepository.clearSasVerification()
 	}
 
@@ -1085,7 +1098,7 @@ class MeshService : Service()
 			}
 			finally
 			{
-				withContext(Dispatchers.Main) {
+				withContext(Dispatchers.Main + NonCancellable) {
 					onResult(sentMsgId)
 				}
 			}
