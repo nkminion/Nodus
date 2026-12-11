@@ -101,6 +101,7 @@ class MeshService : Service()
 	private val discoveredEndpoints = ConcurrentHashMap<String, String>()
 	private val initiatingEndpoints = ConcurrentHashMap<String, String>()
 	private val connectedEndpoints = ConcurrentHashMap<String, String>()
+	private val endpointAuthTokens = ConcurrentHashMap<String, ByteArray>()
 	private val authenticatedEndpoints = ConcurrentHashMap.newKeySet<String>()
 	private val pendingAuthChallenges = ConcurrentHashMap<String, ByteArray>()
 	private val authInProgress = ConcurrentHashMap.newKeySet<String>()
@@ -230,6 +231,7 @@ class MeshService : Service()
 				return
 			}
 			initiatingEndpoints[endpointId] = remoteUuid
+			endpointAuthTokens[endpointId] = info.rawAuthenticationToken
 			Log.d("MeshService", "Connection initiated from: $remoteUuid")
 			connectionsClient.acceptConnection(endpointId, payloadCallback)
 		}
@@ -266,6 +268,7 @@ class MeshService : Service()
 			else
 			{
 				connectedEndpoints.remove(endpointId)
+				endpointAuthTokens.remove(endpointId)
 				Log.e("MeshService", "Connection failed with status: ${result.status.statusCode}")
 			}
 		}
@@ -275,6 +278,7 @@ class MeshService : Service()
 			Log.d("MeshService", "Disconnected from: $endpointId")
 			pendingConnections.remove(endpointId)
 			initiatingEndpoints.remove(endpointId)
+			endpointAuthTokens.remove(endpointId)
 			authenticatedEndpoints.remove(endpointId)
 			pendingAuthChallenges.remove(endpointId)
 			authTimeoutJobs.remove(endpointId)?.cancel()
@@ -416,14 +420,20 @@ class MeshService : Service()
 				}
 				PayloadType.VerifyChallenge -> {
 					val peerUUID = connectedEndpoints[endpointId] ?: return
+					if (peerUUID !in verifiedNodes) return
 					if (body.size != 32) return
-					val sig = secureKeyStore.signData("$myUUID:$peerUUID:".toByteArray(Charsets.UTF_8) + body)
+					val linkToken = endpointAuthTokens[endpointId] ?: return
+					val sig = secureKeyStore.signData(
+						"NODUS_AUTH_V1:$myUUID:$peerUUID:".toByteArray(Charsets.UTF_8) + linkToken + body
+					)
+					if (sig.isEmpty()) return
 					val response = byteArrayOf(PayloadType.VerifyResponse.code) + sig
 					connectionsClient.sendPayload(endpointId, Payload.fromBytes(response))
 				}
 				PayloadType.VerifyResponse -> {
 					val peerUUID = connectedEndpoints[endpointId] ?: return
 					val nonce = pendingAuthChallenges.remove(endpointId) ?: return
+					val linkToken = endpointAuthTokens[endpointId] ?: return
 					serviceScope.launch {
 						try
 						{
@@ -432,7 +442,7 @@ class MeshService : Service()
 							val pubKeyB64 = node?.publicKey
 							if (!isTrusted || pubKeyB64 == null) return@launch
 							val pubKeyBytes = Base64.decode(pubKeyB64, Base64.NO_WRAP)
-							val signedData = "$peerUUID:$myUUID:".toByteArray(Charsets.UTF_8) + nonce
+							val signedData = "NODUS_AUTH_V1:$peerUUID:$myUUID:".toByteArray(Charsets.UTF_8) + linkToken + nonce
 							if (CryptoManager.verifySignature(pubKeyBytes, signedData, body))
 							{
 								authTimeoutJobs.remove(endpointId)?.cancel()
