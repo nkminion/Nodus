@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.util.Base64
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.edit
@@ -20,7 +21,6 @@ import com.google.android.gms.nearby.connection.AdvertisingOptions
 import com.google.android.gms.nearby.connection.ConnectionInfo
 import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback
 import com.google.android.gms.nearby.connection.ConnectionResolution
-import com.google.android.gms.nearby.connection.ConnectionsClient
 import com.google.android.gms.nearby.connection.ConnectionsStatusCodes
 import com.google.android.gms.nearby.connection.DiscoveredEndpointInfo
 import com.google.android.gms.nearby.connection.DiscoveryOptions
@@ -31,6 +31,7 @@ import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
 import com.nkminion.nodus.MainActivity
 import com.nkminion.nodus.crypto.CryptoManager
+import com.nkminion.nodus.crypto.KeyStoreProvider
 import com.nkminion.nodus.crypto.SecureKeyStore
 import com.nkminion.nodus.dao.MessageDao
 import com.nkminion.nodus.dao.NodeDao
@@ -121,13 +122,13 @@ class MeshService : Service()
 	{
 		sentIdentities.add(endpointId)
 	}
-	private lateinit var connectionsClient : ConnectionsClient
+	private lateinit var meshTransport: MeshTransport
 	private lateinit var sharedPreferences : SharedPreferences
 	private lateinit var myUUID : String
 	private lateinit var db : NodusDatabase
 	private lateinit var nodeDao : NodeDao
 	private lateinit var messageDao: MessageDao
-	private lateinit var secureKeyStore: SecureKeyStore
+	private lateinit var secureKeyStore: KeyStoreProvider
 	private val serviceID = "com.nkminion.nodus.MeshService"
 	private val discoveredEndpoints = ConcurrentHashMap<String, String>()
 	private val initiatingEndpoints = ConcurrentHashMap<String, String>()
@@ -240,7 +241,7 @@ class MeshService : Service()
 
 			if (myUUID < peerUUID && pendingConnections.add(endpointId))
 			{
-				connectionsClient.requestConnection(
+				meshTransport.requestConnection(
 					myUUID,
 					endpointId,
 					connectionLifecycleCallback
@@ -284,13 +285,13 @@ class MeshService : Service()
 			if (!isValidUuid || remoteUuid == myUUID || hasDuplicateEndpoint)
 			{
 				Log.w("MeshService", "Rejected invalid or duplicate connection from $remoteUuid ($endpointId)")
-				connectionsClient.rejectConnection(endpointId)
+				meshTransport.rejectConnection(endpointId)
 				return
 			}
 			initiatingEndpoints[endpointId] = remoteUuid
 			endpointAuthTokens[endpointId] = info.rawAuthenticationToken
 			Log.d("MeshService", "Connection initiated from: $remoteUuid")
-			connectionsClient.acceptConnection(endpointId, payloadCallback)
+			meshTransport.acceptConnection(endpointId, payloadCallback)
 		}
 
 		override fun onConnectionResult(endpointId: String, result: ConnectionResolution)
@@ -583,7 +584,7 @@ class MeshService : Service()
 						if (!committed) return@launch
 						if (responsePacket != null)
 						{
-							connectionsClient.sendPayload(endpointId, Payload.fromBytes(responsePacket))
+							meshTransport.sendPayload(endpointId, Payload.fromBytes(responsePacket))
 						}
 						Log.d("MeshService", "SAS generated for $peerUUID")
 					}
@@ -606,7 +607,7 @@ class MeshService : Service()
 						)
 						if (sig.isEmpty()) return@launch
 						val response = byteArrayOf(PayloadType.VerifyResponse.code) + sig
-						connectionsClient.sendPayload(endpointId, Payload.fromBytes(response))
+						meshTransport.sendPayload(endpointId, Payload.fromBytes(response))
 					}
 				}
 				PayloadType.VerifyResponse -> {
@@ -655,7 +656,7 @@ class MeshService : Service()
 									authInProgress.remove(endpointId)
 									pendingFloodQueue.remove(endpointId)
 								}
-								connectionsClient.disconnectFromEndpoint(endpointId)
+								meshTransport.disconnectFromEndpoint(endpointId)
 							}
 						}
 						finally
@@ -745,7 +746,7 @@ class MeshService : Service()
 							}
 							return
 						}
-						connectionsClient.sendPayload(endpointId, Payload.fromBytes(idPacket))
+						meshTransport.sendPayload(endpointId, Payload.fromBytes(idPacket))
 					}
 					if (shouldComplete)
 					{
@@ -842,7 +843,7 @@ class MeshService : Service()
 		manager.createNotificationChannel(msgChannel)
 
 		// Nearby Connections Setup
-		connectionsClient = Nearby.getConnectionsClient(this)
+		meshTransport = NearbyMeshTransport(Nearby.getConnectionsClient(this))
 
 		// Shared Preferences
 		sharedPreferences = getSharedPreferences("NodusPreferences", MODE_PRIVATE)
@@ -860,13 +861,7 @@ class MeshService : Service()
 		// Keys
 		secureKeyStore = SecureKeyStore(this)
 
-		serviceScope.launch {
-			nodeDao.getVerifiedNodes().collect { nodes ->
-				val fresh = nodes.map { it.nodeId }.toSet()
-				verifiedNodes.retainAll(fresh)
-				verifiedNodes.addAll(fresh)
-			}
-		}
+		startVerifiedNodesObserver()
 
 		serviceScope.launch {
 			PeerRepository.peers.collect { currentPeers ->
@@ -878,6 +873,46 @@ class MeshService : Service()
 		}
 	}
 
+	private fun startVerifiedNodesObserver()
+	{
+		serviceScope.launch {
+			nodeDao.getVerifiedNodes().collect { nodes ->
+				val fresh = nodes.map { it.nodeId }.toSet()
+				verifiedNodes.retainAll(fresh)
+				verifiedNodes.addAll(fresh)
+			}
+		}
+	}
+
+	@VisibleForTesting
+	internal fun initForTest(
+		uuid: String,
+		displayName: String,
+		transport: MeshTransport,
+		nodeDao: NodeDao,
+		messageDao: MessageDao,
+		keyStore: KeyStoreProvider
+	)
+	{
+		myUUID = uuid
+		currentSessionDisplayName = displayName
+		meshTransport = transport
+		this.nodeDao = nodeDao
+		this.messageDao = messageDao
+		this.secureKeyStore = keyStore
+		startVerifiedNodesObserver()
+	}
+
+	@VisibleForTesting
+	internal fun isEndpointAuthenticated(endpointId: String): Boolean = endpointId in authenticatedEndpoints
+
+	@VisibleForTesting
+	internal fun isNodeVerified(uuid: String): Boolean = uuid in verifiedNodes
+
+	@VisibleForTesting
+	internal fun connectedEndpointFor(uuid: String): String? =
+		connectedEndpoints.entries.firstOrNull { it.value == uuid }?.key
+
 	override fun onDestroy() {
 		super.onDestroy()
 		if (::sharedPreferences.isInitialized)
@@ -888,11 +923,11 @@ class MeshService : Service()
 		isAdvertising.set(false)
 		isDiscovering.set(false)
 		serviceScope.cancel()
-		if (::connectionsClient.isInitialized)
+		if (::meshTransport.isInitialized)
 		{
-			connectionsClient.stopAdvertising()
-			connectionsClient.stopDiscovery()
-			connectionsClient.stopAllEndpoints()
+			meshTransport.stopAdvertising()
+			meshTransport.stopDiscovery()
+			meshTransport.stopAllEndpoints()
 		}
 		PeerRepository.clearAll()
 		instance = null
@@ -1000,7 +1035,7 @@ class MeshService : Service()
 		{
 			if (isAdvertising.compareAndSet(false, true))
 			{
-				connectionsClient.startAdvertising(
+				meshTransport.startAdvertising(
 					myUUID,
 					this.serviceID,
 					connectionLifecycleCallback,
@@ -1018,7 +1053,7 @@ class MeshService : Service()
 
 			if (isDiscovering.compareAndSet(false, true))
 			{
-				connectionsClient.startDiscovery(
+				meshTransport.startDiscovery(
 					this.serviceID,
 					endpointDiscoveryCallback,
 					discoveryOptions
@@ -1067,7 +1102,7 @@ class MeshService : Service()
 			}
 			return
 		}
-		connectionsClient.sendPayload(endpointId, Payload.fromBytes(packet))
+		meshTransport.sendPayload(endpointId, Payload.fromBytes(packet))
 	}
 
 	fun confirmSasVerification(peerUuid: String, endpointId: String) {
@@ -1105,7 +1140,7 @@ class MeshService : Service()
 					}
 					return@launch
 				}
-				connectionsClient.sendPayload(
+				meshTransport.sendPayload(
 					endpointId,
 					Payload.fromBytes(idPacket)
 				)
@@ -1470,7 +1505,7 @@ class MeshService : Service()
 			if (epId in authenticatedEndpoints && uuid in verifiedNodes)
 			{
 				Log.d("MeshService", "Sending flood packet ${innerPayload[0]} to verified peer $uuid")
-				connectionsClient.sendPayload(epId, Payload.fromBytes(envelope))
+				meshTransport.sendPayload(epId, Payload.fromBytes(envelope))
 				sentCount++
 			}
 		}
@@ -1566,7 +1601,7 @@ class MeshService : Service()
 			val nextEnvelope = packFloodEnvelope(packetId, (ttl - 1).toByte(), innerPayload)
 			connectedEndpoints.forEach { (epId, uuid) ->
 				if (epId != fromEndpointId && epId in authenticatedEndpoints && uuid in verifiedNodes) {
-					connectionsClient.sendPayload(epId, Payload.fromBytes(nextEnvelope))
+					meshTransport.sendPayload(epId, Payload.fromBytes(nextEnvelope))
 				}
 			}
 		}
@@ -2279,11 +2314,11 @@ class MeshService : Service()
 				if (timedOut)
 				{
 					Log.w("MeshService", "Auth challenge timed out for $endpointId, disconnecting")
-					connectionsClient.disconnectFromEndpoint(endpointId)
+					meshTransport.disconnectFromEndpoint(endpointId)
 				}
 			}
 		}
 		val packet = byteArrayOf(PayloadType.VerifyChallenge.code) + nonce
-		connectionsClient.sendPayload(endpointId, Payload.fromBytes(packet))
+		meshTransport.sendPayload(endpointId, Payload.fromBytes(packet))
 	}
 }

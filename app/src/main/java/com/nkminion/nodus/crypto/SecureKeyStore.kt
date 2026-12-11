@@ -19,7 +19,15 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-class SecureKeyStore(context: Context)
+internal interface KeyStoreProvider
+{
+	fun getMyIdentityPublicKeyBytes(): ByteArray
+	fun signData(data: ByteArray): ByteArray
+	fun storeRatchetState(peerUuid: String, state: RatchetState): Boolean
+	fun getRatchetState(peerUuid: String): RatchetState?
+}
+
+class SecureKeyStore(context: Context) : KeyStoreProvider
 {
 	private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 	private val masterKeyAlias = "NodusMasterKey"
@@ -105,7 +113,7 @@ class SecureKeyStore(context: Context)
 		}
 	}
 
-	fun getMyIdentityPublicKeyBytes(): ByteArray
+	override fun getMyIdentityPublicKeyBytes(): ByteArray
 	{
 		return try
 		{
@@ -124,7 +132,7 @@ class SecureKeyStore(context: Context)
 		}
 	}
 
-	fun signData(data: ByteArray): ByteArray
+	override fun signData(data: ByteArray): ByteArray
 	{
 		return try
 		{
@@ -147,7 +155,7 @@ class SecureKeyStore(context: Context)
 		}
 	}
 
-	fun storeRatchetState(peerUuid: String, state: RatchetState): Boolean
+	override fun storeRatchetState(peerUuid: String, state: RatchetState): Boolean
 	{
 		val json = JSONObject().apply {
 			put("dhsPriv", Base64.encodeToString(state.dhsPrivate, Base64.NO_WRAP))
@@ -168,7 +176,7 @@ class SecureKeyStore(context: Context)
 		return encryptAndSave("ratchet_$peerUuid", json.toString().toByteArray(Charsets.UTF_8))
 	}
 
-	fun getRatchetState(peerUuid: String): RatchetState?
+	override fun getRatchetState(peerUuid: String): RatchetState?
     {
 		val raw = loadAndDecrypt("ratchet_$peerUuid") ?: return null
 		return try

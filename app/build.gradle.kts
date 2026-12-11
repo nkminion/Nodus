@@ -36,6 +36,9 @@ android {
 	buildFeatures {
 		compose = true
 	}
+	testOptions {
+		unitTests.isIncludeAndroidResources = true
+	}
 }
 
 dependencies {
@@ -56,10 +59,16 @@ dependencies {
 	implementation(libs.play.services.nearby)
 	implementation(libs.androidx.preference.ktx)
 	testImplementation(libs.junit)
+	testImplementation(libs.jetbrains.kotlinx.coroutines.test)
+	testImplementation(libs.robolectric)
 	androidTestImplementation(platform(libs.androidx.compose.bom))
 	androidTestImplementation(libs.androidx.compose.ui.test.junit4)
 	androidTestImplementation(libs.androidx.espresso.core)
 	androidTestImplementation(libs.androidx.junit)
 	debugImplementation(libs.androidx.compose.ui.test.manifest)
 	debugImplementation(libs.androidx.compose.ui.tooling)
+}
+
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+	dependsOn("testDebugUnitTest")
 }
