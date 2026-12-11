@@ -60,6 +60,7 @@ import java.security.SecureRandom
 import java.security.spec.X509EncodedKeySpec
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -136,7 +137,15 @@ class MeshService : Service()
 	private var isForegroundStarted: Boolean = false
 
 	@Volatile
-	private var isMeshStarted: Boolean = false
+	private var isAdvertising: Boolean = false
+
+	@Volatile
+	private var isDiscovering: Boolean = false
+
+	private val notificationIds = ConcurrentHashMap<String, Int>()
+	private val nextNotificationId = AtomicInteger(1000)
+	private fun notificationIdFor(key: String): Int =
+		notificationIds.computeIfAbsent(key) { nextNotificationId.getAndIncrement() }
 
 	private val seenPacketIds = object : LinkedHashMap<Long, Boolean>(MAX_SEEN_IDS, 0.75f,true)
 	{
@@ -697,7 +706,8 @@ class MeshService : Service()
 			sharedPreferences.unregisterOnSharedPreferenceChangeListener(prefsListener)
 		}
 		beaconJob?.cancel()
-		isMeshStarted = false
+		isAdvertising = false
+		isDiscovering = false
 		serviceScope.cancel()
 		if (::connectionsClient.isInitialized)
 		{
@@ -796,8 +806,7 @@ class MeshService : Service()
 
 	fun startMesh()
 	{
-		if (isMeshStarted) return
-		isMeshStarted = true
+		if (isAdvertising && isDiscovering) return
 		Log.d("MeshService", "Starting mesh advertising and discovery...")
 
 		val advertisingOptions = AdvertisingOptions.Builder()
@@ -810,32 +819,47 @@ class MeshService : Service()
 
 		try
 		{
-			connectionsClient.startAdvertising(
-				myUUID,
-				this.serviceID,
-				connectionLifecycleCallback,
-				advertisingOptions
-			)
-				.addOnSuccessListener { Log.d("MeshService", "Advertising started successfully") }
-				.addOnFailureListener { e -> Log.e("MeshService", "Advertising failed: ${e.message}") }
+			if (!isAdvertising)
+			{
+				isAdvertising = true
+				connectionsClient.startAdvertising(
+					myUUID,
+					this.serviceID,
+					connectionLifecycleCallback,
+					advertisingOptions
+				)
+					.addOnSuccessListener { Log.d("MeshService", "Advertising started successfully") }
+					.addOnFailureListener { e ->
+						isAdvertising = false
+						Log.e("MeshService", "Advertising failed: ${e.message}")
+					}
+			}
 
-			connectionsClient.startDiscovery(
-				this.serviceID,
-				endpointDiscoveryCallback,
-				discoveryOptions
-			)
-				.addOnSuccessListener { Log.d("MeshService", "Discovery started successfully") }
-				.addOnFailureListener { e -> Log.e("MeshService", "Discovery failed: ${e.message}") }
+			if (!isDiscovering)
+			{
+				isDiscovering = true
+				connectionsClient.startDiscovery(
+					this.serviceID,
+					endpointDiscoveryCallback,
+					discoveryOptions
+				)
+					.addOnSuccessListener { Log.d("MeshService", "Discovery started successfully") }
+					.addOnFailureListener { e ->
+						isDiscovering = false
+						Log.e("MeshService", "Discovery failed: ${e.message}")
+					}
+			}
 		}
 		catch (e: SecurityException)
 		{
 			Log.e("MeshService", "Missing Nearby permissions in startMesh: ${e.message}")
-			isMeshStarted = false
+			isAdvertising = false
+			isDiscovering = false
 			stopSelf()
 			return
 		}
 
-		startPresenceBeaconLoop()
+		if (beaconJob?.isActive != true) startPresenceBeaconLoop()
 	}
 
 	fun startKeyExchange(endpointId: String)
@@ -1826,7 +1850,7 @@ class MeshService : Service()
 		try
 		{
 			val manager = getSystemService(NotificationManager::class.java)
-			manager.notify(verifiedUuid.hashCode(), notif)
+			manager.notify(notificationIdFor("mv:$verifiedUuid"), notif)
 		}
 		catch (e: SecurityException)
 		{
@@ -1836,9 +1860,10 @@ class MeshService : Service()
 
 	private fun showIncomingMessageNotification(senderUuid: String, senderName: String, messageText: String)
 	{
+		val notifId = notificationIdFor("msg:$senderUuid")
 		val openAppIntent = PendingIntent.getActivity(
 			this,
-			senderUuid.hashCode(),
+			notifId,
 			Intent(this, MainActivity::class.java).apply {
 				flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
 				putExtra("NAVIGATE_TO_PEER", senderUuid)
@@ -1859,7 +1884,7 @@ class MeshService : Service()
 		try
 		{
 			val manager = getSystemService(NotificationManager::class.java)
-			manager.notify(senderUuid.hashCode() + 10000, notif)
+			manager.notify(notifId, notif)
 		}
 		catch (e: SecurityException)
 		{
