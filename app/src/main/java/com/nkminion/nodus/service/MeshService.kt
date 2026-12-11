@@ -123,6 +123,7 @@ class MeshService : Service()
 	private val activeSasEndpoints = ConcurrentHashMap<String, String>()
 	private val lastKeyExchangeTime = ConcurrentHashMap<String, Long>()
 	private val multiHopLocalKeyPairs = ConcurrentHashMap<String, KeyPair>()
+	private val lastMultiHopTimestamp = ConcurrentHashMap<String, Long>()
 	private val lastBeaconTimestamp = ConcurrentHashMap<String, Long>()
 	private val activeSessionKeys = ConcurrentHashMap<String, ByteArray>()
 	private val peerEcdhPublicKeys = ConcurrentHashMap<String, ByteArray>()
@@ -1124,18 +1125,8 @@ class MeshService : Service()
 		broadcastFlood(buf.array(), bypassRateLimit = true)
 	}
 
-	private fun initiateMultiHopKeyExchange(targetUuid: String, isReply: Boolean = false, forceReset: Boolean = false)
+	private fun sendMultiHopKeyExchangePacket(targetUuid: String, isReply: Boolean, ephPubBytes: ByteArray)
 	{
-		if (!forceReset && secureKeyStore.getRatchetState(targetUuid) != null) return
-		val keyPair = if (forceReset && !isReply)
-		{
-			CryptoManager.generateEcKeyPair().also { multiHopLocalKeyPairs[targetUuid] = it }
-		}
-		else
-		{
-			multiHopLocalKeyPairs.computeIfAbsent(targetUuid) { CryptoManager.generateEcKeyPair() }
-		}
-		val ephPubBytes = keyPair.public.encoded
 		val timestamp = System.currentTimeMillis()
 		val header = "$myUUID:$targetUuid:$timestamp:".toByteArray(Charsets.UTF_8)
 		val signature = secureKeyStore.signData(header + ephPubBytes)
@@ -1159,6 +1150,20 @@ class MeshService : Service()
 
 		broadcastFlood(buf.array(), bypassRateLimit = true)
 		Log.d("MeshService", "Sent MultiHopKeyExchange (isReply=$isReply) to $targetUuid")
+	}
+
+	private fun initiateMultiHopKeyExchange(targetUuid: String, isReply: Boolean = false, forceReset: Boolean = false)
+	{
+		if (!forceReset && secureKeyStore.getRatchetState(targetUuid) != null) return
+		val keyPair = if (forceReset && !isReply)
+		{
+			CryptoManager.generateEcKeyPair().also { multiHopLocalKeyPairs[targetUuid] = it }
+		}
+		else
+		{
+			multiHopLocalKeyPairs.computeIfAbsent(targetUuid) { CryptoManager.generateEcKeyPair() }
+		}
+		sendMultiHopKeyExchangePacket(targetUuid, isReply, keyPair.public.encoded)
 	}
 
 	private fun startPresenceBeaconLoop()
@@ -1615,7 +1620,9 @@ class MeshService : Service()
 							PeerRepository.setPeerVerified(targetUuid, true)
 							showMutualVerificationNotification(targetUuid, bridgeUuid)
 							Log.d("MeshService", "Mutually verified $targetUuid via bridge $bridgeUuid")
-							initiateMultiHopKeyExchange(targetUuid)
+							ratchetLockFor(targetUuid).withLock {
+								initiateMultiHopKeyExchange(targetUuid)
+							}
 						}
 					}
 				}
@@ -1667,7 +1674,7 @@ class MeshService : Service()
 					}
 
 					ratchetLockFor(senderUuid).withLock {
-						val prevTs = sharedPreferences.getLong("kex_ts_$senderUuid", 0L)
+						val prevTs = lastMultiHopTimestamp[senderUuid] ?: 0L
 						if (timestamp <= prevTs)
 						{
 							Log.w("MeshService", "Replayed or stale MultiHopKeyExchange from $senderUuid")
@@ -1675,17 +1682,34 @@ class MeshService : Service()
 						}
 
 						val existingState = secureKeyStore.getRatchetState(senderUuid)
-						val hasTraffic = existingState != null &&
-								(existingState.sendCount > 0 || existingState.recvCount > 0 || existingState.prevChainLen > 0)
-						if (hasTraffic || (isReply && existingState != null))
+						if (existingState != null)
 						{
-							Log.d("MeshService", "Ignoring MultiHopKeyExchange for $senderUuid; ratchet already active")
-							return@withLock
+							if (isReply || myUUID < senderUuid)
+							{
+								Log.d("MeshService", "Ignoring MultiHopKeyExchange for $senderUuid; ratchet already active")
+								return@withLock
+							}
+							if (existingState.recvCount == 0 && existingState.prevChainLen == 0 &&
+								existingState.dhrPublic.contentEquals(peerEphPub)
+							)
+							{
+								lastMultiHopTimestamp[senderUuid] = timestamp
+								sendMultiHopKeyExchangePacket(senderUuid, isReply = true, ephPubBytes = existingState.dhsPublic)
+								return@withLock
+							}
+							val hasTraffic = existingState.sendCount > 0 || existingState.recvCount > 0 || existingState.prevChainLen > 0
+							if (hasTraffic)
+							{
+								Log.d("MeshService", "Ignoring MultiHopKeyExchange for $senderUuid; ratchet has traffic")
+								return@withLock
+							}
 						}
 
 						if (!isReply && multiHopLocalKeyPairs.containsKey(senderUuid) && myUUID < senderUuid)
 						{
-							initiateMultiHopKeyExchange(senderUuid, isReply = false, forceReset = false)
+							multiHopLocalKeyPairs[senderUuid]?.let { existingPair ->
+								sendMultiHopKeyExchangePacket(senderUuid, isReply = false, ephPubBytes = existingPair.public.encoded)
+							}
 							return@withLock
 						}
 
@@ -1695,11 +1719,7 @@ class MeshService : Service()
 						}
 						else
 						{
-							CryptoManager.generateEcKeyPair().also { multiHopLocalKeyPairs[senderUuid] = it }
-						}
-						if (!isReply)
-						{
-							initiateMultiHopKeyExchange(senderUuid, isReply = true, forceReset = true)
+							CryptoManager.generateEcKeyPair()
 						}
 
 						val sharedSecret = try
@@ -1719,8 +1739,12 @@ class MeshService : Service()
 						)
 						if (secureKeyStore.storeRatchetState(senderUuid, state))
 						{
-							sharedPreferences.edit { putLong("kex_ts_$senderUuid", timestamp) }
+							lastMultiHopTimestamp[senderUuid] = timestamp
 							multiHopLocalKeyPairs.remove(senderUuid)
+							if (!isReply)
+							{
+								sendMultiHopKeyExchangePacket(senderUuid, isReply = true, ephPubBytes = myKeyPair.public.encoded)
+							}
 						}
 						Log.d("MeshService", "Initialized multi-hop ratchet state with $senderUuid")
 					}
@@ -1760,8 +1784,12 @@ class MeshService : Service()
 						{
 							val aad = "$msgIdStr:$senderUuid:$myUUID".toByteArray(Charsets.UTF_8)
 							val (updatedState, decryptedText) = CryptoManager.ratchetDecrypt(currentState, ratchetPacket, aad)
+							if (!secureKeyStore.storeRatchetState(senderUuid, updatedState))
+							{
+								Log.e("MeshService", "Failed to persist ratchet state for $senderUuid; dropping message")
+								return@withLock
+							}
 							synchronized(seenMessageIds) { seenMessageIds[msgIdStr] = true }
-							secureKeyStore.storeRatchetState(senderUuid, updatedState)
 							messageDao.insertMessage(
 								MessageEntity(
 									msgIdStr,
