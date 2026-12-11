@@ -74,6 +74,8 @@ class MeshService : Service()
 		private const val RATE_LIMIT_MS = 500L
 		private const val CHAT_BURST_LIMIT = 10
 		private const val CHAT_BURST_WINDOW_MS = 1000L
+		private const val CONTROL_BURST_LIMIT = 10
+		private const val CONTROL_BURST_WINDOW_MS = 1000L
 		private const val BEACON_INTERVAL_MS = 15000L
 		private const val STALE_PEER_TIMEOUT_MS = 40000L
 		private const val MAX_DISPLAY_NAME_LEN = 64
@@ -150,6 +152,9 @@ class MeshService : Service()
 
 	private val lastInboundBeaconTime = ConcurrentHashMap<String, Long>()
 	private val inboundChatTimestamps = ConcurrentHashMap<String, ArrayDeque<Long>>()
+	private val inboundControlTimestamps = ConcurrentHashMap<String, ArrayDeque<Long>>()
+	private val lastMutualReqTimestamp = ConcurrentHashMap<String, Long>()
+	private val lastMutualRespTimestamp = ConcurrentHashMap<String, Long>()
 	private val lastOutboundFloodTime = AtomicLong(0L)
 
 	@Volatile
@@ -291,6 +296,7 @@ class MeshService : Service()
 			sentIdentities.remove(endpointId)
 			lastInboundBeaconTime.remove(endpointId)
 			inboundChatTimestamps.remove(endpointId)
+			inboundControlTimestamps.remove(endpointId)
 			val uuid = connectedEndpoints.remove(endpointId) ?: discoveredEndpoints.remove(endpointId)
 			discoveredEndpoints.remove(endpointId)
 			uuid?.let { uuid ->
@@ -910,15 +916,21 @@ class MeshService : Service()
 
 	fun requestMutualVerification(targetUuid: String)
 	{
+		val timestamp = System.currentTimeMillis()
+		val sig = secureKeyStore.signData("NODUS_MVR_V1:$myUUID:$targetUuid:$timestamp".toByteArray(Charsets.UTF_8))
+		if (sig.isEmpty()) return
 		val reqBytes = myUUID.toByteArray(Charsets.UTF_8)
 		val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
 
-		val buf = ByteBuffer.allocate(1 + 2 + reqBytes.size + 2 + targetBytes.size)
+		val buf = ByteBuffer.allocate(1 + 8 + 2 + reqBytes.size + 2 + targetBytes.size + 2 + sig.size)
 		buf.put(PayloadType.MutualVerifyRequest.code)
+		buf.putLong(timestamp)
 		buf.putShort(reqBytes.size.toShort())
 		buf.put(reqBytes)
 		buf.putShort(targetBytes.size.toShort())
 		buf.put(targetBytes)
+		buf.putShort(sig.size.toShort())
+		buf.put(sig)
 
 		broadcastFlood(buf.array(), bypassRateLimit = true)
 	}
@@ -1165,6 +1177,13 @@ class MeshService : Service()
 
 		val innerPayload = ByteArray(buffer.remaining()).also { buffer.get(it) }
 		val innerType = innerPayload.firstOrNull()?.let { PayloadType.fromByte(it) } ?: return
+		if (innerType != PayloadType.PresenceBeacon &&
+			innerType != PayloadType.ChatMessage &&
+			innerType != PayloadType.ChatAck &&
+			innerType != PayloadType.MutualVerifyRequest &&
+			innerType != PayloadType.MutualVerifyResponse &&
+			innerType != PayloadType.MultiHopKeyExchange
+		) return
 
 		val now = System.currentTimeMillis()
 		when (innerType)
@@ -1184,7 +1203,17 @@ class MeshService : Service()
 					window.addLast(now)
 				}
 			}
-			else -> Unit
+			else -> {
+				val window = inboundControlTimestamps.computeIfAbsent(fromEndpointId) { ArrayDeque() }
+				synchronized(window) {
+					while (window.isNotEmpty() && now - window.first() > CONTROL_BURST_WINDOW_MS)
+					{
+						window.removeFirst()
+					}
+					if (window.size >= CONTROL_BURST_LIMIT) return
+					window.addLast(now)
+				}
+			}
 		}
 
 		synchronized(seenPacketIds) {
@@ -1297,29 +1326,50 @@ class MeshService : Service()
 			}
 
 			PayloadType.MutualVerifyRequest -> {
-				val (requesterUuid, targetUuid) = try
+				val parsed = try
 				{
-					if (innerBody.size < 4) return
+					if (innerBody.size < 14) return
 					val buf = ByteBuffer.wrap(innerBody)
+					val ts = buf.long
 					val reqLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < reqLen + 2) return
+					if (buf.remaining() < reqLen + 4) return
 					val req = ByteArray(reqLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 					val targetLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < targetLen) return
+					if (buf.remaining() < targetLen + 2) return
 					val target = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
-					req to target
+					val sigLen = buf.short.toInt() and 0xFFFF
+					if (buf.remaining() < sigLen) return
+					val sig = ByteArray(sigLen).also { buf.get(it) }
+					arrayOf(ts, req, target, sig)
 				}
 				catch (_: BufferUnderflowException)
 				{
 					Log.w("MeshService", "Malformed MutualVerifyRequest dropped")
 					return
 				}
+				val reqTimestamp = parsed[0] as Long
+				val requesterUuid = parsed[1] as String
+				val targetUuid = parsed[2] as String
+				val reqSig = parsed[3] as ByteArray
 				if (requesterUuid == myUUID || targetUuid == myUUID) return
+				if (runCatching { UUID.fromString(requesterUuid); UUID.fromString(targetUuid) }.isFailure) return
 
 				serviceScope.launch {
 					val requesterNode = nodeDao.getNodeById(requesterUuid)
 					val isRequesterTrusted = requesterNode?.trustStatus == "VerifiedSAS" || requesterNode?.trustStatus == "VerifiedMutual"
-					if (!isRequesterTrusted) return@launch
+					val reqPubB64 = requesterNode?.publicKey
+					if (!isRequesterTrusted || reqPubB64 == null) return@launch
+
+					val prevReqTs = lastMutualReqTimestamp[requesterUuid] ?: 0L
+					if (reqTimestamp <= prevReqTs) return@launch
+					val reqPubBytes = runCatching { Base64.decode(reqPubB64, Base64.NO_WRAP) }.getOrNull() ?: return@launch
+					val reqSignedData = "NODUS_MVR_V1:$requesterUuid:$targetUuid:$reqTimestamp".toByteArray(Charsets.UTF_8)
+					if (!CryptoManager.verifySignature(reqPubBytes, reqSignedData, reqSig))
+					{
+						Log.w("MeshService", "Invalid MutualVerifyRequest signature from $requesterUuid")
+						return@launch
+					}
+					lastMutualReqTimestamp[requesterUuid] = reqTimestamp
 
 					val targetNode = nodeDao.getNodeById(targetUuid)
 					val isTrusted = targetNode?.trustStatus == "VerifiedSAS" ||
@@ -1327,8 +1377,10 @@ class MeshService : Service()
 
 					Log.d("MeshService", "Bridge lookup for $targetUuid: trusted=$isTrusted, hasKey=${targetNode?.publicKey != null}")
 					if (isTrusted && targetNode.publicKey != null) {
-						val attestationPayload = "$targetUuid:${targetNode.publicKey}".toByteArray(Charsets.UTF_8)
+						val respTs = System.currentTimeMillis()
+						val attestationPayload = "NODUS_MV_V1:$requesterUuid:$myUUID:$targetUuid:${targetNode.publicKey}:$respTs".toByteArray(Charsets.UTF_8)
 						val signature = secureKeyStore.signData(attestationPayload)
+						if (signature.isEmpty()) return@launch
 
 						val reqBytes = requesterUuid.toByteArray(Charsets.UTF_8)
 						val bridgeBytes = myUUID.toByteArray(Charsets.UTF_8)
@@ -1336,9 +1388,10 @@ class MeshService : Service()
 						val pubKeyBytes = targetNode.publicKey.toByteArray(Charsets.UTF_8)
 
 						val out = ByteBuffer.allocate(
-							1 + 2 + reqBytes.size + 2 + bridgeBytes.size + 2 + targetBytes.size + 2 + pubKeyBytes.size + signature.size
+							1 + 8 + 2 + reqBytes.size + 2 + bridgeBytes.size + 2 + targetBytes.size + 2 + pubKeyBytes.size + signature.size
 						)
 						out.put(PayloadType.MutualVerifyResponse.code)
+						out.putLong(respTs)
 						out.putShort(reqBytes.size.toShort())
 						out.put(reqBytes)
 						out.putShort(bridgeBytes.size.toShort())
@@ -1362,16 +1415,17 @@ class MeshService : Service()
 			PayloadType.MutualVerifyResponse -> {
 				try
 				{
-					if (innerBody.size < 8) return
+					if (innerBody.size < 16) return
 					val buf = ByteBuffer.wrap(innerBody)
+					val respTs = buf.long
 
 					val reqLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < reqLen + 2) return
+					if (buf.remaining() < reqLen + 6) return
 					val requesterUuid =
 						ByteArray(reqLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 
 					val bridgeLen = buf.short.toInt() and 0xFFFF
-					if (buf.remaining() < bridgeLen + 2) return
+					if (buf.remaining() < bridgeLen + 4) return
 					val bridgeUuid =
 						ByteArray(bridgeLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 
@@ -1410,7 +1464,7 @@ class MeshService : Service()
 							val bridgePubKeyBytes =
 								Base64.decode(bridgeNode.publicKey, Base64.NO_WRAP)
 							val attestationPayload =
-								"$targetUuid:$targetPubKeyBase64".toByteArray(Charsets.UTF_8)
+								"NODUS_MV_V1:$requesterUuid:$bridgeUuid:$targetUuid:$targetPubKeyBase64:$respTs".toByteArray(Charsets.UTF_8)
 
 							val isValid = CryptoManager.verifySignature(
 								publicKeyBytes = bridgePubKeyBytes,
@@ -1422,6 +1476,10 @@ class MeshService : Service()
 								Log.w("MeshService", "Invalid MutualVerifyResponse signature for $targetUuid from $bridgeUuid")
 								return@launch
 							}
+							val respKey = "$bridgeUuid:$targetUuid:$requesterUuid"
+							val prevRespTs = lastMutualRespTimestamp[respKey] ?: 0L
+							if (respTs <= prevRespTs) return@launch
+							lastMutualRespTimestamp[respKey] = respTs
 
 							if (targetUuid == myUUID)
 							{
@@ -1442,7 +1500,7 @@ class MeshService : Service()
 								Log.w("MeshService", "Ignoring MutualVerifyResponse for already verified $targetUuid")
 								return@launch
 							}
-							nodeDao.insertNode(
+							val insertedId = nodeDao.insertNodeIfAbsent(
 								NodeEntity(
 									nodeId = targetUuid,
 									displayName = getPeerLabel(targetUuid),
@@ -1451,6 +1509,7 @@ class MeshService : Service()
 									lastSeen = System.currentTimeMillis()
 								)
 							)
+							if (insertedId == -1L) return@launch
 							verifiedNodes.add(targetUuid)
 							PeerRepository.addOrUpdatePeer(
 								Peer(

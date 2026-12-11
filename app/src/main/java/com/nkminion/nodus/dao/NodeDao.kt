@@ -13,6 +13,9 @@ interface NodeDao
 	@Insert(onConflict = OnConflictStrategy.REPLACE)
 	suspend fun insertNode(node: NodeEntity)
 
+	@Insert(onConflict = OnConflictStrategy.IGNORE)
+	suspend fun insertNodeIfAbsent(node: NodeEntity): Long
+
 	@Query("SELECT * FROM nodes WHERE nodeId = :nodeId LIMIT 1")
 	suspend fun getNodeById(nodeId: String) : NodeEntity?
 
