@@ -1036,6 +1036,7 @@ class MeshService : Service()
 		val timestamp = System.currentTimeMillis()
 		val header = "$myUUID:$targetUuid:$timestamp:".toByteArray(Charsets.UTF_8)
 		val signature = secureKeyStore.signData(header + ephPubBytes)
+		if (signature.isEmpty()) return
 
 		val senderBytes = myUUID.toByteArray(Charsets.UTF_8)
 		val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
@@ -1487,6 +1488,7 @@ class MeshService : Service()
 
 				val targetUuid = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 				if (targetUuid != myUUID) return
+				if (runCatching { UUID.fromString(senderUuid) }.isFailure) return
 
 				val ephLen = buf.short.toInt() and 0xFFFF
 				if (buf.remaining() < ephLen) return
@@ -1513,7 +1515,17 @@ class MeshService : Service()
 					}
 
 					ratchetLockFor(senderUuid).withLock {
-						if (secureKeyStore.getRatchetState(senderUuid) != null)
+						val prevTs = sharedPreferences.getLong("kex_ts_$senderUuid", 0L)
+						if (timestamp <= prevTs)
+						{
+							Log.w("MeshService", "Replayed or stale MultiHopKeyExchange from $senderUuid")
+							return@withLock
+						}
+
+						val existingState = secureKeyStore.getRatchetState(senderUuid)
+						val hasTraffic = existingState != null &&
+								(existingState.sendCount > 0 || existingState.recvCount > 0 || existingState.prevChainLen > 0)
+						if (hasTraffic || (isReply && existingState != null))
 						{
 							Log.d("MeshService", "Ignoring MultiHopKeyExchange for $senderUuid; ratchet already active")
 							return@withLock
@@ -1553,8 +1565,11 @@ class MeshService : Service()
 							peerInitialEcdhPub = peerEphPub,
 							isLexicographicallySmaller = myUUID < senderUuid
 						)
-						secureKeyStore.storeRatchetState(senderUuid, state)
-						multiHopLocalKeyPairs.remove(senderUuid)
+						if (secureKeyStore.storeRatchetState(senderUuid, state))
+						{
+							sharedPreferences.edit { putLong("kex_ts_$senderUuid", timestamp) }
+							multiHopLocalKeyPairs.remove(senderUuid)
+						}
 						Log.d("MeshService", "Initialized multi-hop ratchet state with $senderUuid")
 					}
 				}
