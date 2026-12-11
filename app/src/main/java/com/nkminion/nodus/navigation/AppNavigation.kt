@@ -1,5 +1,6 @@
 package com.nkminion.nodus.navigation
 
+import android.content.Context
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -48,15 +49,19 @@ fun AppNavigation(
 
 	val context = LocalContext.current
 	val db = remember { NodusDatabase.getDBInstance(context) }
+	val myUuid = remember(context)
+	{
+		context.getSharedPreferences("NodusPreferences", Context.MODE_PRIVATE)
+			.getString("NodusUUID", null)
+	}
 	val navController = rememberNavController()
-	val peers by PeerRepository.peers.collectAsState()
 	val activeSas by PeerRepository.activeSasVerification.collectAsState()
 
 	LaunchedEffect(pendingChatPeerUuid) {
 		if (!pendingChatPeerUuid.isNullOrBlank())
 		{
 			val isValidUuid = runCatching { UUID.fromString(pendingChatPeerUuid) }.isSuccess
-			if (isValidUuid)
+			if (isValidUuid && pendingChatPeerUuid != myUuid)
 			{
 				navController.navigate("TextScreen/$pendingChatPeerUuid") {
 					launchSingleTop = true
@@ -109,6 +114,7 @@ fun AppNavigation(
 	}
 
 	activeSas?.let { sasState ->
+		val peers by PeerRepository.peers.collectAsState()
 		val sasPeerName = peers.firstOrNull { it.uuid == sasState.peerUuid }?.displayName
 		AlertDialog(
 			containerColor = MaterialTheme.colorScheme.primaryContainer,

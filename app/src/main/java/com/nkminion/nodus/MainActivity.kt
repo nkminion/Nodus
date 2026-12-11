@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -65,13 +66,16 @@ class MainActivity : ComponentActivity()
 		super.onCreate(savedInstanceState)
 		pendingChatPeerUuid = intent?.getStringExtra("NAVIGATE_TO_PEER")
 		val missingPermissions = mutableListOf<String>()
-		if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED)
+		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)
 		{
-			missingPermissions.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
-		}
-		if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED)
-		{
-			missingPermissions.add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+			if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED)
+			{
+				missingPermissions.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+			}
+			if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED)
+			{
+				missingPermissions.add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+			}
 		}
 		if (ContextCompat.checkSelfPermission(this,android.Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED)
 		{
@@ -114,6 +118,7 @@ class MainActivity : ComponentActivity()
 			{
 				AppRouter(
 					initialDisplayName = if (pendingChatPeerUuid != null) savedDisplayName else null,
+					savedDisplayName = savedDisplayName,
 					onSaveDisplayName = { name ->
 						getSharedPreferences("NodusPreferences", MODE_PRIVATE)
 							.edit { putString("NodusDisplayName", name) }
@@ -137,6 +142,15 @@ class MainActivity : ComponentActivity()
 		}
 	}
 
+	override fun onWindowFocusChanged(hasFocus: Boolean)
+	{
+		super.onWindowFocusChanged(hasFocus)
+		if (hasFocus && MeshService.instance == null && hasRequiredMeshPermissions())
+		{
+			startMeshService()
+		}
+	}
+
 	override fun onNewIntent(intent: Intent)
 	{
 		super.onNewIntent(intent)
@@ -148,11 +162,20 @@ class MainActivity : ComponentActivity()
 @Composable
 fun AppRouter(
 	initialDisplayName: String?,
+	savedDisplayName: String?,
 	onSaveDisplayName: (String) -> Unit,
 	pendingChatPeerUuid: String?,
 	onConsumedChatPeerUuid: () -> Unit
 ) {
 	var displayName by rememberSaveable { mutableStateOf(initialDisplayName) }
+	LaunchedEffect(pendingChatPeerUuid, savedDisplayName)
+	{
+		if (displayName == null && pendingChatPeerUuid != null && savedDisplayName != null)
+		{
+			displayName = savedDisplayName
+		}
+	}
+
 	if (displayName == null)
 	{
 		LoginScreenContent(
