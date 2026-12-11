@@ -1027,6 +1027,7 @@ class MeshService : Service()
 			else
 			{
 				Log.w("MeshService", "Mutual verification failed for 2+ hop peer $targetUuid")
+				return@launch
 			}
 		}
 		if (pendingMutualVerifications.putIfAbsent(targetUuid, timeoutJob) != null)
@@ -1554,6 +1555,7 @@ class MeshService : Service()
 					else
 					{
 						Log.w("MeshService", "Bridge cannot vouch for $targetUuid (trusted=$isTrusted, hasKey=${targetNode?.publicKey != null})")
+						return@launch
 					}
 				}
 			}

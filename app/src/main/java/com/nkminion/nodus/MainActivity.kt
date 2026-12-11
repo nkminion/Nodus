@@ -136,9 +136,10 @@ class MainActivity : ComponentActivity()
 	override fun onResume()
 	{
 		super.onResume()
-		if (MeshService.instance == null && hasRequiredMeshPermissions())
+		if (hasRequiredMeshPermissions())
 		{
-			startMeshService()
+			val service = MeshService.instance
+			if (service == null) startMeshService() else service.startMesh()
 		}
 	}
 

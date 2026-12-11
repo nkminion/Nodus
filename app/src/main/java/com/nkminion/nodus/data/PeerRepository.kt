@@ -99,6 +99,5 @@ object PeerRepository
 	{
 		_peers.value = emptyList()
 		clearSasVerification()
-		activeChatPeerUuid = null
 	}
 }
