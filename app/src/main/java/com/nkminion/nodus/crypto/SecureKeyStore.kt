@@ -1,22 +1,23 @@
 package com.nkminion.nodus.crypto
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import org.json.JSONObject
 import java.security.GeneralSecurityException
-import java.security.KeyStore
 import java.security.KeyPairGenerator
+import java.security.KeyStore
 import java.security.PrivateKey
+import java.security.ProviderException
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import androidx.core.content.edit
-import org.json.JSONObject
 
 class SecureKeyStore(context: Context)
 {
@@ -27,8 +28,19 @@ class SecureKeyStore(context: Context)
 
 	init
 	{
-		ensureMasterKeyExists()
-		ensureIdentityKeyExists()
+		try
+		{
+			ensureMasterKeyExists()
+			ensureIdentityKeyExists()
+		}
+		catch (e: GeneralSecurityException)
+		{
+			Log.e("SecureKeyStore", "Keystore init failed: ${e.message}")
+		}
+		catch (e: ProviderException)
+		{
+			Log.e("SecureKeyStore", "Keystore HAL error during init: ${e.message}")
+		}
 	}
 
 	private fun ensureMasterKeyExists()
@@ -86,6 +98,11 @@ class SecureKeyStore(context: Context)
 			Log.e("SecureKeyStore", "Failed to load master key: ${e.message}")
 			null
 		}
+		catch (e: ProviderException)
+		{
+			Log.e("SecureKeyStore", "Keystore HAL error loading master key: ${e.message}")
+			null
+		}
 	}
 
 	fun getMyIdentityPublicKeyBytes(): ByteArray
@@ -98,6 +115,11 @@ class SecureKeyStore(context: Context)
 		catch (e: GeneralSecurityException)
 		{
 			Log.e("SecureKeyStore", "Failed to load identity public key: ${e.message}")
+			ByteArray(0)
+		}
+		catch (e: ProviderException)
+		{
+			Log.e("SecureKeyStore", "Keystore HAL error loading identity key: ${e.message}")
 			ByteArray(0)
 		}
 	}
@@ -118,14 +140,14 @@ class SecureKeyStore(context: Context)
 			Log.e("SecureKeyStore", "Failed to sign data: ${e.message}")
 			ByteArray(0)
 		}
+		catch (e: ProviderException)
+		{
+			Log.e("SecureKeyStore", "Keystore HAL error signing data: ${e.message}")
+			ByteArray(0)
+		}
 	}
 
-	fun storeSessionKey(peerUuid: String, sessionKeyBytes: ByteArray)
-	{
-		encryptAndSave("peer_$peerUuid", sessionKeyBytes)
-	}
-
-	fun storeRatchetState(peerUuid: String, state: RatchetState)
+	fun storeRatchetState(peerUuid: String, state: RatchetState): Boolean
 	{
 		val json = JSONObject().apply {
 			put("dhsPriv", Base64.encodeToString(state.dhsPrivate, Base64.NO_WRAP))
@@ -141,8 +163,8 @@ class SecureKeyStore(context: Context)
 			val skippedJson = JSONObject()
 			state.skippedKeys.forEach { (k, v) -> skippedJson.put(k, Base64.encodeToString(v, Base64.NO_WRAP)) }
 			put("skipped", skippedJson)
-			}
-		encryptAndSave("ratchet_$peerUuid", json.toString().toByteArray(Charsets.UTF_8))
+		}
+		return encryptAndSave("ratchet_$peerUuid", json.toString().toByteArray(Charsets.UTF_8))
 	}
 
 	fun getRatchetState(peerUuid: String): RatchetState?
@@ -176,10 +198,11 @@ class SecureKeyStore(context: Context)
 		}
 	}
 
-	private fun encryptAndSave(prefKey: String, data: ByteArray)
+	@SuppressLint("ApplySharedPref")
+	private fun encryptAndSave(prefKey: String, data: ByteArray): Boolean
 	{
-		val masterKey = getMasterKey() ?: return
-		try
+		val masterKey = getMasterKey() ?: return false
+		return try
 		{
 			val cipher = Cipher.getInstance("AES/GCM/NoPadding")
 			cipher.init(Cipher.ENCRYPT_MODE, masterKey)
@@ -189,11 +212,17 @@ class SecureKeyStore(context: Context)
 			val payload = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
 			Base64.encodeToString(encryptedBytes, Base64.NO_WRAP)
 
-			prefs.edit(commit = true) { putString(prefKey, payload) }
+			prefs.edit().putString(prefKey, payload).commit()
 		}
 		catch (e: GeneralSecurityException)
 		{
 			Log.e("SecureKeyStore", "Failed to encrypt $prefKey: ${e.message}")
+			false
+		}
+		catch (e: ProviderException)
+		{
+			Log.e("SecureKeyStore", "Keystore HAL error encrypting $prefKey: ${e.message}")
+			false
 		}
 	}
 
@@ -222,6 +251,11 @@ class SecureKeyStore(context: Context)
 		catch (e: IllegalArgumentException)
 		{
 			Log.e("SecureKeyStore", "Corrupted payload for $prefKey: ${e.message}")
+			null
+		}
+		catch (e: ProviderException)
+		{
+			Log.e("SecureKeyStore", "Android Keystore unavailable for $prefKey: ${e.message}")
 			null
 		}
 	}

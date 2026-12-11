@@ -812,7 +812,6 @@ class MeshService : Service()
 		val sessionKey = activeSessionKeys[peerUuid]
 		if (sessionKey != null) {
 			confirmedSasPeers.add(peerUuid)
-			secureKeyStore.storeSessionKey(peerUuid, sessionKey)
 
 			val endpointId = connectedEndpoints.entries.firstOrNull { it.value == peerUuid }?.key
 			if (endpointId != null) {
@@ -930,60 +929,71 @@ class MeshService : Service()
 		}
 
 		serviceScope.launch {
-			val sentMsgId = ratchetLockFor(targetUuid).withLock {
-				val state = secureKeyStore.getRatchetState(targetUuid)
-				if (state == null)
-				{
-					val node = nodeDao.getNodeById(targetUuid)
-					if (node?.trustStatus == "VerifiedMutual" || node?.trustStatus == "VerifiedSAS")
+			var sentMsgId: String? = null
+			try
+			{
+				sentMsgId = ratchetLockFor(targetUuid).withLock {
+					val state = secureKeyStore.getRatchetState(targetUuid)
+					if (state == null)
 					{
-						initiateMultiHopKeyExchange(targetUuid)
+						val node = nodeDao.getNodeById(targetUuid)
+						if (node?.trustStatus == "VerifiedMutual" || node?.trustStatus == "VerifiedSAS")
+						{
+							initiateMultiHopKeyExchange(targetUuid)
+						}
+						return@withLock null
 					}
-					return@withLock null
-				}
 
-				if (connectedEndpoints.none { (epId, uuid) -> epId in authenticatedEndpoints && uuid in verifiedNodes }) return@withLock null
+					if (connectedEndpoints.none { (epId, uuid) -> epId in authenticatedEndpoints && uuid in verifiedNodes }) return@withLock null
 
-				val now = System.currentTimeMillis()
-				val prev = lastOutboundFloodTime.get()
-				if (now - prev < RATE_LIMIT_MS || !lastOutboundFloodTime.compareAndSet(prev, now))
-				{
-					return@withLock null
-				}
+					val now = System.currentTimeMillis()
+					val prev = lastOutboundFloodTime.get()
+					if (now - prev < RATE_LIMIT_MS || !lastOutboundFloodTime.compareAndSet(prev, now))
+					{
+						return@withLock null
+					}
 
-				val msgUuid = UUID.randomUUID()
-				val msgId = msgUuid.toString()
-				val aad = "$msgId:$myUUID:$targetUuid".toByteArray(Charsets.UTF_8)
-				val (updatedState, ratchetCiphertext) = CryptoManager.ratchetEncrypt(state, trimmed, aad)
-				val senderBytes = myUUID.toByteArray(Charsets.UTF_8)
-				val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
+					val msgUuid = UUID.randomUUID()
+					val msgId = msgUuid.toString()
+					val aad = "$msgId:$myUUID:$targetUuid".toByteArray(Charsets.UTF_8)
+					val (updatedState, ratchetCiphertext) = CryptoManager.ratchetEncrypt(state, trimmed, aad)
+					val senderBytes = myUUID.toByteArray(Charsets.UTF_8)
+					val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
 
-				val buf = ByteBuffer.allocate(1 + 16 + 2 + senderBytes.size + 2 + targetBytes.size + ratchetCiphertext.size)
-				buf.put(PayloadType.ChatMessage.code)
-				buf.putLong(msgUuid.mostSignificantBits)
-				buf.putLong(msgUuid.leastSignificantBits)
-				buf.putShort(senderBytes.size.toShort())
-				buf.put(senderBytes)
-				buf.putShort(targetBytes.size.toShort())
-				buf.put(targetBytes)
-				buf.put(ratchetCiphertext)
+					val buf = ByteBuffer.allocate(1 + 16 + 2 + senderBytes.size + 2 + targetBytes.size + ratchetCiphertext.size)
+					buf.put(PayloadType.ChatMessage.code)
+					buf.putLong(msgUuid.mostSignificantBits)
+					buf.putLong(msgUuid.leastSignificantBits)
+					buf.putShort(senderBytes.size.toShort())
+					buf.put(senderBytes)
+					buf.putShort(targetBytes.size.toShort())
+					buf.put(targetBytes)
+					buf.put(ratchetCiphertext)
 
-				secureKeyStore.storeRatchetState(targetUuid, updatedState)
-				messageDao.insertMessage(
-					MessageEntity(
-						msgId,
-						myUUID,
-						targetUuid,
-						trimmed,
-						System.currentTimeMillis(),
-						"SENT"
+					if (!secureKeyStore.storeRatchetState(targetUuid, updatedState))
+					{
+						Log.e("MeshService", "Failed to persist ratchet state for $targetUuid; aborting send")
+						return@withLock null
+					}
+					messageDao.insertMessage(
+						MessageEntity(
+							msgId,
+							myUUID,
+							targetUuid,
+							trimmed,
+							System.currentTimeMillis(),
+							"SENT"
+						)
 					)
-				)
-				broadcastFlood(buf.array(), bypassRateLimit = true)
-				msgId
+					broadcastFlood(buf.array(), bypassRateLimit = true)
+					msgId
+				}
 			}
-			withContext(Dispatchers.Main) {
-				onResult(sentMsgId)
+			finally
+			{
+				withContext(Dispatchers.Main) {
+					onResult(sentMsgId)
+				}
 			}
 		}
 	}
