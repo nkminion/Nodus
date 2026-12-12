@@ -146,6 +146,10 @@ class MeshService : Service()
 	private val pendingConnections = ConcurrentHashMap.newKeySet<String>()
 	private val peerLastSeen = ConcurrentHashMap<String, Long>()
 	private val localKeyPairs = ConcurrentHashMap<String, KeyPair>()
+	private val pendingKexInitiations = ConcurrentHashMap.newKeySet<String>()
+	private val kexReplyTimeoutJobs = ConcurrentHashMap<String, Job>()
+	@Volatile
+	private var sasDialogTimeoutJob: Job? = null
 	private val activeSasKeyPairs = ConcurrentHashMap<String, KeyPair>()
 	private val activeSasEndpoints = ConcurrentHashMap<String, String>()
 	private val lastKeyExchangeTime = ConcurrentHashMap<String, Long>()
@@ -374,11 +378,13 @@ class MeshService : Service()
 				}
 			}
 			synchronized(sasStateLock) {
-				localKeyPairs.remove(endpointId)
+				clearLocalKexStateLocked(endpointId)
 				lastKeyExchangeTime.remove(endpointId)
 				sentIdentities.remove(endpointId)
 				if (PeerRepository.activeSasVerification.value?.endpointId == endpointId)
 				{
+					sasDialogTimeoutJob?.cancel()
+					sasDialogTimeoutJob = null
 					PeerRepository.clearSasVerification()
 				}
 				disconnectedUuid?.let { u ->
@@ -457,6 +463,10 @@ class MeshService : Service()
 						val canProceed = synchronized(sasStateLock) {
 							if (alreadyVerified || (isReply && peerUUID in confirmedSasPeers))
 							{
+								if (isReply)
+								{
+									clearLocalKexStateLocked(endpointId)
+								}
 								Log.w("MeshService", "Rejected KeyExchange for already verified peer $peerUUID")
 								return@synchronized false
 							}
@@ -467,10 +477,10 @@ class MeshService : Service()
 									Log.w("MeshService", "Ignored unsolicited KeyExchange while SAS dialog is active")
 									return@synchronized false
 								}
-								if (localKeyPairs.containsKey(endpointId))
+								if (localKeyPairs.containsKey(endpointId) || endpointId in pendingKexInitiations)
 								{
 									if (myUUID < peerUUID) return@synchronized false
-									localKeyPairs.remove(endpointId)
+									clearLocalKexStateLocked(endpointId)
 								}
 								val now = System.currentTimeMillis()
 								val lastKex = lastKeyExchangeTime[endpointId] ?: 0L
@@ -484,7 +494,11 @@ class MeshService : Service()
 							}
 							else
 							{
-								if (PeerRepository.activeSasVerification.value != null) return@synchronized false
+								if (PeerRepository.activeSasVerification.value != null)
+								{
+									clearLocalKexStateLocked(endpointId)
+									return@synchronized false
+								}
 								existingLocalPair = localKeyPairs[endpointId]
 								existingLocalPair != null
 							}
@@ -492,7 +506,16 @@ class MeshService : Service()
 						if (!canProceed) return@launch
 
 						val myIdentityPub = secureKeyStore.getMyIdentityPublicKeyBytes()
-						if (myIdentityPub.isEmpty()) return@launch
+						if (myIdentityPub.isEmpty())
+						{
+							if (isReply)
+							{
+								synchronized(sasStateLock) {
+									existingLocalPair?.let { clearLocalKexPairLocked(endpointId, it) }
+								}
+							}
+							return@launch
+						}
 						val myKeyPair = if (!isReply) {
 							CryptoManager.generateEcKeyPair()
 						}
@@ -518,7 +541,7 @@ class MeshService : Service()
 							if (isReply)
 							{
 								synchronized(sasStateLock) {
-									localKeyPairs.remove(endpointId, myKeyPair)
+									clearLocalKexPairLocked(endpointId, myKeyPair)
 								}
 							}
 							Log.w("MeshService", "Invalid KeyExchange public key from $peerUUID: ${e.message}")
@@ -533,18 +556,26 @@ class MeshService : Service()
 							sharedSecret = sessionKey
 						)
 
-						val committed = synchronized(sasStateLock) {
-							if (connectedEndpoints[endpointId] != peerUUID) return@synchronized false
-							if (isReply && peerUUID in confirmedSasPeers) return@synchronized false
-							if (PeerRepository.activeSasVerification.value != null) return@synchronized false
+						val dialogTimeoutJob = synchronized(sasStateLock) {
+							if (connectedEndpoints[endpointId] != peerUUID ||
+								(isReply && peerUUID in confirmedSasPeers) ||
+								PeerRepository.activeSasVerification.value != null
+							)
+							{
+								if (isReply)
+								{
+									clearLocalKexPairLocked(endpointId, myKeyPair)
+								}
+								return@synchronized null
+							}
 							if (isReply)
 							{
-								if (localKeyPairs.remove(endpointId) !== myKeyPair) return@synchronized false
+								if (!clearLocalKexPairLocked(endpointId, myKeyPair)) return@synchronized null
 							}
-							else if (localKeyPairs.containsKey(endpointId))
+							else if (localKeyPairs.containsKey(endpointId) || endpointId in pendingKexInitiations)
 							{
-								if (myUUID < peerUUID) return@synchronized false
-								localKeyPairs.remove(endpointId)
+								if (myUUID < peerUUID) return@synchronized null
+								clearLocalKexStateLocked(endpointId)
 							}
 							confirmedSasPeers.remove(peerUUID)
 							pendingPeerIdentities.remove(peerUUID)
@@ -556,9 +587,9 @@ class MeshService : Service()
 							pendingPeerIdentityKeys[peerUUID] = peerIdPubBytes
 							peerEcdhPublicKeys[peerUUID] = peerPubBytes
 							PeerRepository.showSASVerification(peerUUID, endpointId, sasCode)
-							true
-						}
-						if (!committed) return@launch
+							scheduleSasDialogTimeoutLocked(peerUUID, endpointId)
+						} ?: return@launch
+						dialogTimeoutJob.start()
 						if (responsePacket != null)
 						{
 							meshTransport.sendPayload(endpointId, Payload.fromBytes(responsePacket))
@@ -891,6 +922,17 @@ class MeshService : Service()
 		startVerifiedNodesObserver()
 	}
 
+	@Volatile
+	@VisibleForTesting
+	internal var kexReplyTimeoutMs: Long = 10_000L
+
+	@Volatile
+	@VisibleForTesting
+	internal var sasDialogTimeoutMs: Long = 45_000L
+
+	@VisibleForTesting
+	internal fun activeLocalKeyPairCount(): Int = synchronized(sasStateLock) { localKeyPairs.size }
+
 	@VisibleForTesting
 	internal fun isEndpointAuthenticated(endpointId: String): Boolean = endpointId in authenticatedEndpoints
 
@@ -908,6 +950,17 @@ class MeshService : Service()
 			sharedPreferences.unregisterOnSharedPreferenceChangeListener(prefsListener)
 		}
 		beaconJob?.cancel()
+		authTimeoutJobs.values.forEach { it.cancel() }
+		authTimeoutJobs.clear()
+		pendingMutualVerifications.values.forEach { it.cancel() }
+		pendingMutualVerifications.clear()
+		synchronized(sasStateLock) {
+			kexReplyTimeoutJobs.values.forEach { it.cancel() }
+			kexReplyTimeoutJobs.clear()
+			sasDialogTimeoutJob?.cancel()
+			sasDialogTimeoutJob = null
+			pendingKexInitiations.clear()
+		}
 		isAdvertising.set(false)
 		isDiscovering.set(false)
 		serviceScope.cancel()
@@ -1068,29 +1121,118 @@ class MeshService : Service()
 		if (beaconJob?.isActive != true) startPresenceBeaconLoop()
 	}
 
+	private fun hasActiveVerificationLocked(): Boolean =
+		PeerRepository.activeSasVerification.value != null ||
+			localKeyPairs.isNotEmpty() ||
+			pendingKexInitiations.isNotEmpty() ||
+			pendingMutualVerifications.isNotEmpty()
+
+	private fun clearLocalKexStateLocked(endpointId: String)
+	{
+		pendingKexInitiations.remove(endpointId)
+		localKeyPairs.remove(endpointId)
+		kexReplyTimeoutJobs.remove(endpointId)?.cancel()
+	}
+
+	private fun clearLocalKexPairLocked(endpointId: String, expectedPair: KeyPair): Boolean
+	{
+		val removed = localKeyPairs.remove(endpointId, expectedPair)
+		if (removed)
+		{
+			kexReplyTimeoutJobs.remove(endpointId)?.cancel()
+		}
+		return removed
+	}
+
+	private fun scheduleKexReplyTimeoutLocked(endpointId: String, keyPair: KeyPair): Job
+	{
+		kexReplyTimeoutJobs.remove(endpointId)?.cancel()
+		val timeoutMs = kexReplyTimeoutMs
+		val timeoutJob = serviceScope.launch(start = CoroutineStart.LAZY) {
+			val selfJob = coroutineContext[Job]
+			delay(timeoutMs.milliseconds)
+			val removed = synchronized(sasStateLock) {
+				if (selfJob != null) kexReplyTimeoutJobs.remove(endpointId, selfJob)
+				localKeyPairs.remove(endpointId, keyPair)
+			}
+			if (removed)
+			{
+				Log.w("MeshService", "KeyExchange reply timed out for $endpointId")
+			}
+		}
+		kexReplyTimeoutJobs[endpointId] = timeoutJob
+		return timeoutJob
+	}
+
+	private fun scheduleSasDialogTimeoutLocked(peerUuid: String, endpointId: String): Job
+	{
+		sasDialogTimeoutJob?.cancel()
+		val timeoutMs = sasDialogTimeoutMs
+		val timeoutJob = serviceScope.launch(start = CoroutineStart.LAZY) {
+			val selfJob = coroutineContext[Job]
+			delay(timeoutMs.milliseconds)
+			val timedOut = synchronized(sasStateLock) {
+				if (sasDialogTimeoutJob !== selfJob) return@synchronized false
+				val current = PeerRepository.activeSasVerification.value
+				current?.peerUuid == peerUuid && current.endpointId == endpointId
+			}
+			if (timedOut)
+			{
+				Log.w("MeshService", "SAS verification dialog timed out for $peerUuid ($endpointId)")
+				rejectSasVerification(peerUuid, endpointId)
+			}
+		}
+		sasDialogTimeoutJob = timeoutJob
+		return timeoutJob
+	}
+
 	fun startKeyExchange(endpointId: String)
 	{
 		val peerUuid = connectedEndpoints[endpointId] ?: return
-		val keyPair = CryptoManager.generateEcKeyPair()
 		synchronized(sasStateLock) {
+			if (hasActiveVerificationLocked()) return
 			confirmedSasPeers.remove(peerUuid)
 			pendingPeerIdentities.remove(peerUuid)
 			pendingPeerIdentityKeys.remove(peerUuid)
 			sentIdentities.remove(endpointId)
-			localKeyPairs[endpointId] = keyPair
+			pendingKexInitiations.add(endpointId)
 		}
 
-		val packet = buildKeyExchangePacket(
-			isReply = false,
-			peerUuid = peerUuid,
-			ephPubBytes = keyPair.public.encoded
-		) ?: run {
-			synchronized(sasStateLock) {
-				localKeyPairs.remove(endpointId, keyPair)
+		serviceScope.launch {
+			var committed = false
+			try
+			{
+				val keyPair = CryptoManager.generateEcKeyPair()
+				val packet = buildKeyExchangePacket(
+					isReply = false,
+					peerUuid = peerUuid,
+					ephPubBytes = keyPair.public.encoded
+				) ?: return@launch
+
+				val replyTimeoutJob = synchronized(sasStateLock) {
+					if (!pendingKexInitiations.remove(endpointId)) return@synchronized null
+					if (connectedEndpoints[endpointId] != peerUuid || hasActiveVerificationLocked())
+					{
+						return@synchronized null
+					}
+					localKeyPairs[endpointId] = keyPair
+					committed = true
+					scheduleKexReplyTimeoutLocked(endpointId, keyPair)
+				} ?: return@launch
+
+				meshTransport.sendPayload(endpointId, Payload.fromBytes(packet))
+				replyTimeoutJob.start()
 			}
-			return
+			finally
+			{
+				if (!committed)
+				{
+					synchronized(sasStateLock) {
+						pendingKexInitiations.remove(endpointId)
+					}
+				}
+			}
 		}
-		meshTransport.sendPayload(endpointId, Payload.fromBytes(packet))
 	}
 
 	fun confirmSasVerification(peerUuid: String, endpointId: String) {
@@ -1099,6 +1241,8 @@ class MeshService : Service()
 			if (sk != null && activeSasEndpoints[peerUuid] == endpointId && connectedEndpoints[endpointId] == peerUuid) {
 				confirmedSasPeers.add(peerUuid)
 				lastKeyExchangeTime[endpointId] = System.currentTimeMillis()
+				sasDialogTimeoutJob?.cancel()
+				sasDialogTimeoutJob = null
 				PeerRepository.clearSasVerification()
 				sk
 			} else {
@@ -1156,7 +1300,7 @@ class MeshService : Service()
 			sessionKey = activeSessionKeys.remove(peerUuid)
 			myKeyPair = activeSasKeyPairs.remove(peerUuid)
 			peerEcdhPub = peerEcdhPublicKeys.remove(peerUuid)
-			localKeyPairs.remove(endpointId)
+			clearLocalKexStateLocked(endpointId)
 			sessionKey != null && myKeyPair != null && peerEcdhPub != null
 		}
 		if (!ready) return
@@ -1212,40 +1356,56 @@ class MeshService : Service()
 			confirmedSasPeers.remove(peerUuid)
 			pendingPeerIdentities.remove(peerUuid)
 			pendingPeerIdentityKeys.remove(peerUuid)
-			localKeyPairs.remove(endpointId)
+			clearLocalKexStateLocked(endpointId)
 			sentIdentities.remove(endpointId)
+			sasDialogTimeoutJob?.cancel()
+			sasDialogTimeoutJob = null
 			PeerRepository.clearSasVerification()
 		}
 	}
 
 	fun verifyPeer(targetUuid: String)
 	{
-		val timeoutJob = serviceScope.launch(start = CoroutineStart.LAZY) {
-			delay(4000L.milliseconds)
-			pendingMutualVerifications.remove(targetUuid)
-			val endpointId = connectedEndpoints.entries.firstOrNull { it.value == targetUuid }?.key
-			if (endpointId != null)
-			{
-				val existingNode = nodeDao.getNodeById(targetUuid)
-				if (existingNode?.trustStatus != "VerifiedMutual" &&
-					existingNode?.trustStatus != "VerifiedSAS" &&
-					PeerRepository.activeSasVerification.value == null
-				)
+		val timeoutJob = synchronized(sasStateLock) {
+			if (hasActiveVerificationLocked()) return
+			val job = serviceScope.launch(start = CoroutineStart.LAZY) {
+				val selfJob = coroutineContext[Job]
+				try
 				{
-					Log.d("MeshService", "Mutual verification timed out for $targetUuid, falling back to SAS")
-					startKeyExchange(endpointId)
+					delay(4000L.milliseconds)
+					val endpointId = connectedEndpoints.entries.firstOrNull { it.value == targetUuid }?.key
+					if (endpointId == null)
+					{
+						synchronized(sasStateLock) {
+							pendingMutualVerifications.remove(targetUuid, selfJob)
+						}
+						Log.w("MeshService", "Mutual verification failed for 2+ hop peer $targetUuid")
+						return@launch
+					}
+					val existingNode = nodeDao.getNodeById(targetUuid)
+					val canFallback = synchronized(sasStateLock) {
+						if (!isActive) return@synchronized false
+						pendingMutualVerifications.remove(targetUuid, selfJob)
+					}
+					if (canFallback &&
+						existingNode?.trustStatus != "VerifiedMutual" &&
+						existingNode?.trustStatus != "VerifiedSAS" &&
+						PeerRepository.activeSasVerification.value == null
+					)
+					{
+						Log.d("MeshService", "Mutual verification timed out for $targetUuid, falling back to SAS")
+						startKeyExchange(endpointId)
+					}
+				}
+				finally
+				{
+					synchronized(sasStateLock) {
+						pendingMutualVerifications.remove(targetUuid, selfJob)
+					}
 				}
 			}
-			else
-			{
-				Log.w("MeshService", "Mutual verification failed for 2+ hop peer $targetUuid")
-				return@launch
-			}
-		}
-		if (pendingMutualVerifications.putIfAbsent(targetUuid, timeoutJob) != null)
-		{
-			timeoutJob.cancel()
-			return
+			pendingMutualVerifications[targetUuid] = job
+			job
 		}
 		requestMutualVerification(targetUuid)
 		timeoutJob.start()
@@ -1253,23 +1413,25 @@ class MeshService : Service()
 
 	fun requestMutualVerification(targetUuid: String)
 	{
-		val timestamp = System.currentTimeMillis()
-		val sig = secureKeyStore.signData("NODUS_MVR_V1:$myUUID:$targetUuid:$timestamp".toByteArray(Charsets.UTF_8))
-		if (sig.isEmpty()) return
-		val reqBytes = myUUID.toByteArray(Charsets.UTF_8)
-		val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
+		serviceScope.launch {
+			val timestamp = System.currentTimeMillis()
+			val sig = secureKeyStore.signData("NODUS_MVR_V1:$myUUID:$targetUuid:$timestamp".toByteArray(Charsets.UTF_8))
+			if (sig.isEmpty()) return@launch
+			val reqBytes = myUUID.toByteArray(Charsets.UTF_8)
+			val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
 
-		val buf = ByteBuffer.allocate(1 + 8 + 2 + reqBytes.size + 2 + targetBytes.size + 2 + sig.size)
-		buf.put(PayloadType.MutualVerifyRequest.code)
-		buf.putLong(timestamp)
-		buf.putShort(reqBytes.size.toShort())
-		buf.put(reqBytes)
-		buf.putShort(targetBytes.size.toShort())
-		buf.put(targetBytes)
-		buf.putShort(sig.size.toShort())
-		buf.put(sig)
+			val buf = ByteBuffer.allocate(1 + 8 + 2 + reqBytes.size + 2 + targetBytes.size + 2 + sig.size)
+			buf.put(PayloadType.MutualVerifyRequest.code)
+			buf.putLong(timestamp)
+			buf.putShort(reqBytes.size.toShort())
+			buf.put(reqBytes)
+			buf.putShort(targetBytes.size.toShort())
+			buf.put(targetBytes)
+			buf.putShort(sig.size.toShort())
+			buf.put(sig)
 
-		broadcastFlood(buf.array(), bypassRateLimit = true)
+			broadcastFlood(buf.array(), bypassRateLimit = true)
+		}
 	}
 
 	fun sendEncryptedMessage(targetUuid: String, plaintext: String, onResult: (String?) -> Unit = {})
@@ -1377,7 +1539,6 @@ class MeshService : Service()
 		val signatureBytes: ByteArray
 	)
 
-	/** Upserts a direct 1-hop peer without overwriting verified multi-hop or live-authenticated names. Caller holds [authStateLock]. */
 	private fun upsertDirectPeerLocked(peerUuid: String, savedNode: NodeEntity?)
 	{
 		val isAuthenticatedDirect =
@@ -1402,7 +1563,6 @@ class MeshService : Service()
 		)
 	}
 
-	/** Encodes a display name as `[2B big-endian len][UTF-8 bytes]` capped at [MAX_DISPLAY_NAME_BYTES]. */
 	private fun encodeBoundedDisplayName(name: String): ByteArray
 	{
 		val rawBytes = name.toByteArray(Charsets.UTF_8)
@@ -1422,7 +1582,6 @@ class MeshService : Service()
 		}.array()
 	}
 
-	/** Validates and parses `[2B big-endian nameLen][UTF-8 nameBytes][trailing sig]` without oversized allocation. */
 	private fun parseDisplayNameAndSignature(buf: ByteBuffer): ParsedNameAndSignature?
 	{
 		if (buf.remaining() < 2) return null
@@ -1976,7 +2135,11 @@ class MeshService : Service()
 									return@withLock
 								}
 
-								if (pendingMutualVerifications.remove(targetUuid)?.also { it.cancel() } == null) return@withLock
+								val cancelledJob = synchronized(sasStateLock) {
+									pendingMutualVerifications.remove(targetUuid)
+								}
+								if (cancelledJob == null) return@withLock
+								cancelledJob.cancel()
 								val existingTarget = nodeDao.getNodeById(targetUuid)
 								if (existingTarget?.trustStatus == "VerifiedSAS" || existingTarget?.trustStatus == "VerifiedMutual")
 								{

@@ -786,4 +786,243 @@ class MeshRoutingTest {
 		assertEquals("Charlie", a.nodeDao.getNodeById(c.uuid)?.displayName)
 		assertEquals("Charlie", PeerRepository.peers.value.firstOrNull { it.uuid == c.uuid }?.displayName)
 	}
+
+	private fun buildSignedKeyExchange(
+		sender: MeshNode,
+		targetUuid: String,
+		isReply: Boolean,
+		ephPubBytes: ByteArray
+	): ByteArray {
+		val replyByte: Byte = if (isReply) 1 else 0
+		val idPub = sender.keyStore.getMyIdentityPublicKeyBytes()
+		val signedData = "NODUS_KEX_V1:${sender.uuid}:$targetUuid:".toByteArray(Charsets.UTF_8) +
+			byteArrayOf(replyByte) + ephPubBytes
+		val sig = sender.keyStore.signData(signedData)
+		return ByteBuffer.allocate(1 + 1 + 2 + ephPubBytes.size + 2 + idPub.size + 2 + sig.size).apply {
+			put(PayloadType.KeyExchange.code)
+			put(replyByte)
+			putShort(ephPubBytes.size.toShort())
+			put(ephPubBytes)
+			putShort(idPub.size.toShort())
+			put(idPub)
+			putShort(sig.size.toShort())
+			put(sig)
+		}.array()
+	}
+
+	@Test
+	fun backToBackVerificationRequests_singleFlightGuardRejectsSecondPeerWithoutOrphanedKeyPairs() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-0000000000b1")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-0000000000b2")
+		val c = network.createNode("Charlie", "00000000-0000-0000-0000-0000000000b3")
+		val bridge = network.createNode("Bridge", "00000000-0000-0000-0000-0000000000b4")
+
+		network.markVerifiedPair(a, bridge)
+		network.connectAndAwait(a, bridge, expectAuthenticated = true)
+		network.connectAndAwait(a, b, expectAuthenticated = false)
+		network.connectAndAwait(a, c, expectAuthenticated = false)
+
+		val epAB = a.service.connectedEndpointFor(b.uuid)!!
+		val epAC = a.service.connectedEndpointFor(c.uuid)!!
+		val epBA = b.service.connectedEndpointFor(a.uuid)!!
+		a.service.kexReplyTimeoutMs = 150L
+
+		// 1. Back-to-back startKeyExchange() on two unverified peers: only first proceeds; timeout clears keypair cleanly
+		network.packetInterceptor = { trace ->
+			if (trace.fromUuid == b.uuid && trace.toUuid == a.uuid && trace.outerType == PayloadType.KeyExchange) {
+				InterceptAction.Drop
+			} else {
+				InterceptAction.Deliver
+			}
+		}
+
+		a.service.startKeyExchange(epAB)
+		a.service.startKeyExchange(epAC)
+
+		awaitUntil {
+			network.traces.any { it.fromUuid == a.uuid && it.toUuid == b.uuid && it.outerType == PayloadType.KeyExchange }
+		}
+		awaitUntil(timeoutMs = 1500L) {
+			a.service.activeLocalKeyPairCount() == 0 && !network.hasInFlightDeliveries()
+		}
+		Thread.sleep(100)
+
+		assertTrue(network.traces.none { it.toUuid == c.uuid && it.outerType == PayloadType.KeyExchange })
+		assertEquals(0, a.service.activeLocalKeyPairCount())
+
+		// Clear B's dialog and verify back-to-back verifyPeer() also admits only the first peer
+		b.service.rejectSasVerification(a.uuid, epBA)
+		assertNull(PeerRepository.activeSasVerification.value)
+		network.traces.clear()
+		network.packetInterceptor = { InterceptAction.Deliver }
+
+		a.service.verifyPeer(b.uuid)
+		a.service.verifyPeer(c.uuid)
+		a.service.startKeyExchange(epAC)
+
+		awaitUntil {
+			network.traces.any {
+				it.fromUuid == a.uuid && it.toUuid == bridge.uuid && it.innerType == PayloadType.MutualVerifyRequest
+			} && !network.hasInFlightDeliveries()
+		}
+		Thread.sleep(100)
+
+		val mvrTraces = network.traces.filter {
+			it.fromUuid == a.uuid && it.toUuid == bridge.uuid && it.innerType == PayloadType.MutualVerifyRequest
+		}
+		assertEquals(1, mvrTraces.size)
+		val bodyText = String(mvrTraces.single().innerBody!!, Charsets.UTF_8)
+		assertTrue(bodyText.contains(b.uuid))
+		assertFalse(bodyText.contains(c.uuid))
+		assertTrue(network.traces.none { it.toUuid == c.uuid && it.outerType == PayloadType.KeyExchange })
+		assertEquals(0, a.service.activeLocalKeyPairCount())
+	}
+
+	@Test
+	fun droppedKeyExchangeReply_clearsStateAfterTimeoutAndRetryOpensSas() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-0000000000c1")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-0000000000c2")
+		network.connectAndAwait(a, b, expectAuthenticated = false)
+
+		val epAB = a.service.connectedEndpointFor(b.uuid)!!
+		val epBA = b.service.connectedEndpointFor(a.uuid)!!
+		a.service.kexReplyTimeoutMs = 150L
+
+		// First attempt: drop B's KeyExchange(isReply = true)
+		network.packetInterceptor = { trace ->
+			if (trace.fromUuid == b.uuid &&
+				trace.toUuid == a.uuid &&
+				trace.outerType == PayloadType.KeyExchange &&
+				trace.bytes.getOrNull(1) == 1.toByte()
+			) {
+				InterceptAction.Drop
+			} else {
+				InterceptAction.Deliver
+			}
+		}
+
+		a.service.startKeyExchange(epAB)
+		awaitUntil {
+			network.traces.any {
+				it.fromUuid == b.uuid && it.toUuid == a.uuid && it.outerType == PayloadType.KeyExchange
+			}
+		}
+		awaitUntil(timeoutMs = 1500L) { a.service.activeLocalKeyPairCount() == 0 }
+		assertNull(PeerRepository.activeSasVerification.value?.takeIf { it.endpointId == epAB })
+
+		// Reset B's shared-JVM dialog state so retry tests A's own SAS dialog cleanly
+		b.service.rejectSasVerification(a.uuid, epBA)
+		assertNull(PeerRepository.activeSasVerification.value)
+		a.service.kexReplyTimeoutMs = 1_000L
+
+		// Retry: drop A's KeyExchange(isReply = false) to B (isolating B from shared PeerRepository) and deliver signed reply from B
+		val ephB = CryptoManager.generateEcKeyPair()
+		network.traces.clear()
+		network.packetInterceptor = { trace ->
+			if (trace.fromUuid == a.uuid &&
+				trace.toUuid == b.uuid &&
+				trace.outerType == PayloadType.KeyExchange &&
+				trace.bytes.getOrNull(1) == 0.toByte()
+			) {
+				InterceptAction.Drop
+			} else {
+				InterceptAction.Deliver
+			}
+		}
+
+		a.service.startKeyExchange(epAB)
+		awaitUntil {
+			network.traces.any {
+				it.fromUuid == a.uuid &&
+					it.toUuid == b.uuid &&
+					it.outerType == PayloadType.KeyExchange &&
+					it.bytes.getOrNull(1) == 0.toByte()
+			} && a.service.activeLocalKeyPairCount() == 1
+		}
+		val replyPacket = buildSignedKeyExchange(b, a.uuid, isReply = true, ephPubBytes = ephB.public.encoded)
+		a.transport.endpointPayloadCallbacks[epAB]?.onPayloadReceived(epAB, Payload.fromBytes(replyPacket))
+		awaitUntil {
+			PeerRepository.activeSasVerification.value?.let {
+				it.peerUuid == b.uuid && it.endpointId == epAB
+			} == true
+		}
+		assertEquals(0, a.service.activeLocalKeyPairCount())
+	}
+
+	@Test
+	fun abandonedSasDialog_autoClearsAfterTimeoutAndAllowsSubsequentKeyExchange() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-0000000000d1")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-0000000000d2")
+		network.connectAndAwait(a, b, expectAuthenticated = false)
+
+		val epBA = b.service.connectedEndpointFor(a.uuid)!!
+		b.service.sasDialogTimeoutMs = 200L
+
+		val ephA1 = CryptoManager.generateEcKeyPair()
+		val kex1 = buildSignedKeyExchange(a, b.uuid, isReply = false, ephPubBytes = ephA1.public.encoded)
+		b.transport.endpointPayloadCallbacks[epBA]!!.onPayloadReceived(epBA, Payload.fromBytes(kex1))
+
+		awaitUntil {
+			PeerRepository.activeSasVerification.value?.let {
+				it.peerUuid == a.uuid && it.endpointId == epBA
+			} == true
+		}
+
+		// Never tap confirm/cancel -> sasDialogTimeoutMs auto-clears the dialog
+		awaitUntil(timeoutMs = 1500L) { PeerRepository.activeSasVerification.value == null }
+		assertEquals(0, b.service.activeLocalKeyPairCount())
+
+		// Wait past the 2s unsolicited KeyExchange rate-limit window, then resend KeyExchange cleanly
+		Thread.sleep(2050)
+		val ephA2 = CryptoManager.generateEcKeyPair()
+		val kex2 = buildSignedKeyExchange(a, b.uuid, isReply = false, ephPubBytes = ephA2.public.encoded)
+		b.transport.endpointPayloadCallbacks[epBA]!!.onPayloadReceived(epBA, Payload.fromBytes(kex2))
+
+		awaitUntil {
+			PeerRepository.activeSasVerification.value?.let {
+				it.peerUuid == a.uuid && it.endpointId == epBA
+			} == true
+		}
+		assertEquals(0, b.service.activeLocalKeyPairCount())
+	}
+
+	@Test
+	fun keyExchangeReply_droppedWhileDialogActiveOrAlreadyVerified_clearsLocalKeyPairs() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-0000000000e1")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-0000000000e2")
+		network.connectAndAwait(a, b, expectAuthenticated = false)
+
+		val epAB = a.service.connectedEndpointFor(b.uuid)!!
+		val epBA = b.service.connectedEndpointFor(a.uuid)!!
+
+		// 1. Reply dropped because activeSasVerification != null must still clear localKeyPairs[epAB] immediately
+		a.service.startKeyExchange(epAB)
+		awaitUntil {
+			network.traces.any {
+				it.fromUuid == b.uuid && it.toUuid == a.uuid && it.outerType == PayloadType.KeyExchange
+			} && !network.hasInFlightDeliveries()
+		}
+		awaitUntil { a.service.activeLocalKeyPairCount() == 0 }
+
+		// 2. Reply dropped because peer became verified must also clear localKeyPairs[epAB] immediately
+		b.service.rejectSasVerification(a.uuid, epBA)
+		assertNull(PeerRepository.activeSasVerification.value)
+
+		network.packetInterceptor = { trace ->
+			if (trace.fromUuid == a.uuid && trace.toUuid == b.uuid && trace.outerType == PayloadType.KeyExchange) {
+				InterceptAction.Hold
+			} else {
+				InterceptAction.Deliver
+			}
+		}
+		a.service.startKeyExchange(epAB)
+		awaitUntil { network.heldPackets.size == 1 && a.service.activeLocalKeyPairCount() == 1 }
+
+		network.markVerifiedPair(a, b)
+		val ephB = CryptoManager.generateEcKeyPair()
+		val lateReply = buildSignedKeyExchange(b, a.uuid, isReply = true, ephPubBytes = ephB.public.encoded)
+		a.transport.endpointPayloadCallbacks[epAB]!!.onPayloadReceived(epAB, Payload.fromBytes(lateReply))
+
+		awaitUntil { a.service.activeLocalKeyPairCount() == 0 }
+	}
 }
