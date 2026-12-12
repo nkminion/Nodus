@@ -49,7 +49,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -75,6 +79,22 @@ class MeshService : Service()
 	{
 		var instance: MeshService? = null
 			private set
+
+		private val _quitEvents = MutableSharedFlow<Unit>(
+			replay = 0,
+			extraBufferCapacity = 1,
+			onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST
+		)
+		val quitEvents: SharedFlow<Unit> = _quitEvents.asSharedFlow()
+
+		@Volatile
+		var isQuitting: Boolean = false
+			private set
+
+		fun resetQuitState()
+		{
+			isQuitting = false
+		}
 
 		private const val MAX_TTL: Byte = 4
 		private const val MAX_SEEN_IDS = 1000
@@ -200,6 +220,10 @@ class MeshService : Service()
 	private val lastMutualReqTimestamp = ConcurrentHashMap<String, Long>()
 	private val lastMutualRespTimestamp = ConcurrentHashMap<String, Long>()
 	private val lastOutboundFloodTime = AtomicLong(0L)
+	private val lastSentBeaconTimestamp = AtomicLong(0L)
+	private val displayNameLock = Any()
+	private var verifiedNodesObserverJob: Job? = null
+	private var foregroundCountObserverJob: Job? = null
 
 	@Volatile
 	var currentSessionDisplayName: String = "Node"
@@ -209,7 +233,26 @@ class MeshService : Service()
 	private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
 		if (key == "NodusDisplayName")
 		{
-			currentSessionDisplayName = prefs.getString("NodusDisplayName", null) ?: "Node"
+			updateSessionDisplayName(prefs.getString("NodusDisplayName", null) ?: "Node")
+		}
+	}
+
+	fun updateSessionDisplayName(newName: String)
+	{
+		val sanitized = sanitizeDisplayName(newName) ?: "Node"
+		val changed: Boolean
+		synchronized(displayNameLock) {
+			changed = currentSessionDisplayName != sanitized
+			if (changed)
+			{
+				currentSessionDisplayName = sanitized
+			}
+		}
+		if (changed && !isQuitting && ::meshTransport.isInitialized && ::secureKeyStore.isInitialized)
+		{
+			serviceScope.launch {
+				broadcastPresenceBeaconNow()
+			}
 		}
 	}
 	private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback()
@@ -880,25 +923,30 @@ class MeshService : Service()
 		// Keys
 		secureKeyStore = SecureKeyStore(this)
 
-		startVerifiedNodesObserver()
+		ensureServiceObserversStarted()
+	}
 
-		serviceScope.launch {
-			PeerRepository.peers.collect { currentPeers ->
-				if (isForegroundStarted)
-				{
-					updateForegroundNodeCount(currentPeers.size)
+	private fun ensureServiceObserversStarted()
+	{
+		if (verifiedNodesObserverJob?.isActive != true && ::nodeDao.isInitialized)
+		{
+			verifiedNodesObserverJob = serviceScope.launch {
+				nodeDao.getVerifiedNodes().collect { nodes ->
+					val fresh = nodes.map { it.nodeId }.toSet()
+					verifiedNodes.retainAll(fresh)
+					verifiedNodes.addAll(fresh)
 				}
 			}
 		}
-	}
-
-	private fun startVerifiedNodesObserver()
-	{
-		serviceScope.launch {
-			nodeDao.getVerifiedNodes().collect { nodes ->
-				val fresh = nodes.map { it.nodeId }.toSet()
-				verifiedNodes.retainAll(fresh)
-				verifiedNodes.addAll(fresh)
+		if (foregroundCountObserverJob?.isActive != true)
+		{
+			foregroundCountObserverJob = serviceScope.launch {
+				PeerRepository.peers.collect { currentPeers ->
+					if (isForegroundStarted)
+					{
+						updateForegroundNodeCount(currentPeers.size)
+					}
+				}
 			}
 		}
 	}
@@ -919,7 +967,7 @@ class MeshService : Service()
 		this.nodeDao = nodeDao
 		this.messageDao = messageDao
 		this.secureKeyStore = keyStore
-		startVerifiedNodesObserver()
+		ensureServiceObserversStarted()
 	}
 
 	@Volatile
@@ -943,13 +991,14 @@ class MeshService : Service()
 	internal fun connectedEndpointFor(uuid: String): String? =
 		connectedEndpoints.entries.firstOrNull { it.value == uuid }?.key
 
-	override fun onDestroy() {
-		super.onDestroy()
-		if (::sharedPreferences.isInitialized)
-		{
-			sharedPreferences.unregisterOnSharedPreferenceChangeListener(prefsListener)
-		}
+	private fun stopMeshAndCancelJobs()
+	{
 		beaconJob?.cancel()
+		beaconJob = null
+		verifiedNodesObserverJob?.cancel()
+		verifiedNodesObserverJob = null
+		foregroundCountObserverJob?.cancel()
+		foregroundCountObserverJob = null
 		authTimeoutJobs.values.forEach { it.cancel() }
 		authTimeoutJobs.clear()
 		pendingMutualVerifications.values.forEach { it.cancel() }
@@ -963,7 +1012,7 @@ class MeshService : Service()
 		}
 		isAdvertising.set(false)
 		isDiscovering.set(false)
-		serviceScope.cancel()
+		serviceScope.coroutineContext.cancelChildren()
 		if (::meshTransport.isInitialized)
 		{
 			meshTransport.stopAdvertising()
@@ -971,6 +1020,16 @@ class MeshService : Service()
 			meshTransport.stopAllEndpoints()
 		}
 		PeerRepository.clearAll()
+	}
+
+	override fun onDestroy() {
+		super.onDestroy()
+		if (::sharedPreferences.isInitialized)
+		{
+			sharedPreferences.unregisterOnSharedPreferenceChangeListener(prefsListener)
+		}
+		stopMeshAndCancelJobs()
+		serviceScope.cancel()
 		instance = null
 	}
 
@@ -978,11 +1037,17 @@ class MeshService : Service()
 	{
 		if (intent?.action == "ACTION_STOP_SERVICE")
 		{
+			isQuitting = true
 			isForegroundStarted = false
 			stopForeground(STOP_FOREGROUND_REMOVE)
+			stopMeshAndCancelJobs()
+			_quitEvents.tryEmit(Unit)
 			stopSelf()
 			return START_NOT_STICKY
 		}
+
+		isQuitting = false
+		ensureServiceObserversStarted()
 
 		try
 		{
@@ -1061,6 +1126,7 @@ class MeshService : Service()
 
 	fun startMesh()
 	{
+		if (isQuitting) return
 		if (isAdvertising.get() && isDiscovering.get()) return
 		Log.d("MeshService", "Starting mesh advertising and discovery...")
 
@@ -1658,6 +1724,36 @@ class MeshService : Service()
 		sendMultiHopKeyExchangePacket(targetUuid, isReply, keyPair.public.encoded)
 	}
 
+	private fun broadcastPresenceBeaconNow()
+	{
+		if (isQuitting || !::meshTransport.isInitialized || !::secureKeyStore.isInitialized) return
+		val hasVerifiedNeighbor = connectedEndpoints.any { (epId, uuid) ->
+			epId in authenticatedEndpoints && uuid in verifiedNodes
+		}
+		if (!hasVerifiedNeighbor) return
+
+		val timestamp = lastSentBeaconTimestamp.updateAndGet { prev ->
+			maxOf(System.currentTimeMillis(), prev + 1)
+		}
+		val name = currentSessionDisplayName
+		val uuidBytes = myUUID.toByteArray(Charsets.UTF_8)
+		val nameBytes = name.toByteArray(Charsets.UTF_8)
+		val sig = secureKeyStore.signData("$myUUID:$name:$timestamp".toByteArray(Charsets.UTF_8))
+		if (sig.isEmpty()) return
+
+		val beacon = ByteBuffer.allocate(1 + 8 + 2 + uuidBytes.size + 2 + nameBytes.size + 2 + sig.size).apply {
+			put(PayloadType.PresenceBeacon.code)
+			putLong(timestamp)
+			putShort(uuidBytes.size.toShort())
+			put(uuidBytes)
+			putShort(nameBytes.size.toShort())
+			put(nameBytes)
+			putShort(sig.size.toShort())
+			put(sig)
+		}.array()
+		broadcastFlood(beacon, bypassRateLimit = true)
+	}
+
 	private fun startPresenceBeaconLoop()
 	{
 		beaconJob?.cancel()
@@ -1679,31 +1775,7 @@ class MeshService : Service()
 					}
 					isStale
 				}
-				val hasVerifiedNeighbor = connectedEndpoints.any { (epId, uuid) ->
-					epId in authenticatedEndpoints && uuid in verifiedNodes
-				}
-				if (hasVerifiedNeighbor)
-				{
-					val timestamp = System.currentTimeMillis()
-					val name = currentSessionDisplayName
-					val uuidBytes = myUUID.toByteArray(Charsets.UTF_8)
-					val nameBytes = name.toByteArray(Charsets.UTF_8)
-					val sig = secureKeyStore.signData("$myUUID:$name:$timestamp".toByteArray(Charsets.UTF_8))
-					if (sig.isNotEmpty())
-					{
-						val beacon = ByteBuffer.allocate(1 + 8 + 2 + uuidBytes.size + 2 + nameBytes.size + 2 + sig.size).apply {
-							put(PayloadType.PresenceBeacon.code)
-							putLong(timestamp)
-							putShort(uuidBytes.size.toShort())
-							put(uuidBytes)
-							putShort(nameBytes.size.toShort())
-							put(nameBytes)
-							putShort(sig.size.toShort())
-							put(sig)
-						}.array()
-						broadcastFlood(beacon, bypassRateLimit = true)
-					}
-				}
+				broadcastPresenceBeaconNow()
 			}
 		}
 	}
@@ -1840,6 +1912,31 @@ class MeshService : Service()
 		return job
 	}
 
+	private fun verifySignedPresenceBeacon(
+		senderUuid: String,
+		rawName: String,
+		timestamp: Long,
+		publicKeyBase64: String,
+		sigBytes: ByteArray
+	): Boolean
+	{
+		val pubKeyBytes = runCatching { Base64.decode(publicKeyBase64, Base64.NO_WRAP) }.getOrNull() ?: return false
+		val signedData = "$senderUuid:$rawName:$timestamp".toByteArray(Charsets.UTF_8)
+		if (!CryptoManager.verifySignature(pubKeyBytes, signedData, sigBytes))
+		{
+			Log.w("MeshService", "Invalid PresenceBeacon signature for $senderUuid")
+			return false
+		}
+		return synchronized(timestampLock) {
+			val prevTs = lastBeaconTimestamp[senderUuid] ?: 0L
+			if (timestamp <= prevTs) false
+			else {
+				lastBeaconTimestamp[senderUuid] = timestamp
+				true
+			}
+		}
+	}
+
 	private fun dispatchFloodedPayload(hops: Int, innerPayload: ByteArray): Job?
 	{
 		if (innerPayload.isEmpty()) return null
@@ -1877,42 +1974,46 @@ class MeshService : Service()
 				val beaconName = sanitizeDisplayName(rawName)
 				val sigBytes = parsed[3] as ByteArray
 				if (senderUuid == myUUID || !isCanonicalUuid(senderUuid)) return null
-				val hasAuthenticatedDirect = synchronized(authStateLock) {
-					connectedEndpoints.any { (ep, u) -> u == senderUuid && ep in authenticatedEndpoints }
-				}
-				if (hasAuthenticatedDirect) return null
 
 				serviceScope.launch(floodDispatchDispatcher) {
 					floodDispatchMutex.withLock {
 						val savedNode = nodeDao.getNodeById(senderUuid)
+						val hasAuthenticatedDirect = synchronized(authStateLock) {
+							connectedEndpoints.any { (ep, u) -> u == senderUuid && ep in authenticatedEndpoints }
+						}
 						if (savedNode?.publicKey != null)
 						{
-							val pubKeyBytes = Base64.decode(savedNode.publicKey, Base64.NO_WRAP)
-							val signedData = "$senderUuid:$rawName:$timestamp".toByteArray(Charsets.UTF_8)
-							if (!CryptoManager.verifySignature(pubKeyBytes, signedData, sigBytes))
+							if (!verifySignedPresenceBeacon(senderUuid, rawName, timestamp, savedNode.publicKey, sigBytes))
 							{
-								Log.w("MeshService", "Invalid PresenceBeacon signature for $senderUuid")
 								return@withLock
 							}
-							val isNewer = synchronized(timestampLock) {
-								val prevTs = lastBeaconTimestamp[senderUuid] ?: 0L
-								if (timestamp <= prevTs) false
-								else {
-									lastBeaconTimestamp[senderUuid] = timestamp
-									true
-								}
-							}
-							if (!isNewer) return@withLock
+						}
+						else if (hasAuthenticatedDirect)
+						{
+							return@withLock
 						}
 						else if (!peerLastSeen.containsKey(senderUuid) && peerLastSeen.size >= MAX_TRACKED_PEERS)
 						{
 							return@withLock
 						}
-						peerLastSeen[senderUuid] = System.currentTimeMillis()
 
 						val isVerified = savedNode?.let {
 							it.trustStatus == "VerifiedSAS" || it.trustStatus == "VerifiedMutual"
 						} ?: false
+
+						if (hasAuthenticatedDirect)
+						{
+							if (!isVerified) return@withLock
+							nodeDao.updateLastSeen(senderUuid)
+							if (beaconName != null)
+							{
+								nodeDao.updateDisplayName(senderUuid, beaconName)
+								PeerRepository.updatePeerDisplayName(senderUuid, beaconName)
+							}
+							return@withLock
+						}
+
+						peerLastSeen[senderUuid] = System.currentTimeMillis()
 
 						val existingPeerName = PeerRepository.peers.value.firstOrNull { it.uuid == senderUuid }?.displayName
 						val resolvedName = if (savedNode != null)

@@ -38,6 +38,7 @@ class MeshRoutingTest {
 	@Before
 	fun setUp() {
 		Dispatchers.setMain(Dispatchers.Unconfined)
+		MeshService.resetQuitState()
 		PeerRepository.clearAll()
 		PeerRepository.activeChatPeerUuid = null
 		network = FakeMeshNetwork()
@@ -49,6 +50,7 @@ class MeshRoutingTest {
 		shadowOf(Looper.getMainLooper()).idle()
 		PeerRepository.clearAll()
 		PeerRepository.activeChatPeerUuid = null
+		MeshService.resetQuitState()
 		Dispatchers.resetMain()
 	}
 
@@ -1024,5 +1026,135 @@ class MeshRoutingTest {
 		a.transport.endpointPayloadCallbacks[epAB]!!.onPayloadReceived(epAB, Payload.fromBytes(lateReply))
 
 		awaitUntil { a.service.activeLocalKeyPairCount() == 0 }
+	}
+
+	@Test
+	fun updateSessionDisplayName_propagatesImmediatelyToAlreadyConnected1HopVerifiedPeerAndDedups() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-0000000000f1")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-0000000000f2")
+		network.markVerifiedPair(a, b)
+		network.connectAndAwait(a, b, expectAuthenticated = true)
+
+		assertEquals("Alice", b.nodeDao.getNodeById(a.uuid)?.displayName)
+		network.traces.clear()
+
+		// Simulate Login / AppNavigation committing a new name after MeshService already connected
+		a.service.updateSessionDisplayName("Alice Renamed")
+		// Redundant duplicate call with the same sanitized name must not emit a second beacon
+		a.service.updateSessionDisplayName("  Alice Renamed\n ")
+
+		awaitUntil {
+			runBlocking { b.nodeDao.getNodeById(a.uuid)?.displayName } == "Alice Renamed" &&
+				PeerRepository.peers.value.firstOrNull { it.uuid == a.uuid }?.displayName == "Alice Renamed"
+		}
+		Thread.sleep(100)
+		awaitUntil { !network.hasInFlightDeliveries() }
+
+		val beaconTraces = network.traces.filter {
+			it.fromUuid == a.uuid && it.toUuid == b.uuid && it.innerType == PayloadType.PresenceBeacon
+		}
+		assertEquals(1, beaconTraces.size)
+		val peerOnB = PeerRepository.peers.value.firstOrNull { it.uuid == a.uuid }
+		assertEquals(true, peerOnB?.isVerified)
+		assertEquals(1, peerOnB?.hops)
+
+		// Direct disconnect + endpoint loss must still remove peer cleanly (no stale peerLastSeen entry created by 1-hop beacon)
+		val epBA = b.service.connectedEndpointFor(a.uuid)!!
+		a.transport.disconnectFromEndpoint(a.service.connectedEndpointFor(b.uuid)!!)
+		b.transport.discoveryCallback?.onEndpointLost(epBA)
+		awaitUntil { PeerRepository.peers.value.none { it.uuid == a.uuid } }
+	}
+
+	@Test
+	fun updateSessionDisplayName_propagatesAcrossHopsToAlreadyConnected2HopVerifiedPeer() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000101")
+		val b = network.createNode("Bridge", "00000000-0000-0000-0000-000000000102")
+		val c = network.createNode("Charlie", "00000000-0000-0000-0000-000000000103")
+
+		network.markVerifiedPair(a, b)
+		network.markVerifiedPair(b, c)
+		network.markVerifiedPair(a, c, trustStatus = "VerifiedMutual")
+		network.connectAndAwait(a, b, expectAuthenticated = true)
+		network.connectAndAwait(b, c, expectAuthenticated = true)
+
+		assertEquals("Alice", b.nodeDao.getNodeById(a.uuid)?.displayName)
+		assertEquals("Alice", c.nodeDao.getNodeById(a.uuid)?.displayName)
+
+		a.service.updateSessionDisplayName("Alice 2Hop")
+
+		awaitUntil {
+			runBlocking {
+				b.nodeDao.getNodeById(a.uuid)?.displayName == "Alice 2Hop" &&
+					c.nodeDao.getNodeById(a.uuid)?.displayName == "Alice 2Hop"
+			} && PeerRepository.peers.value.firstOrNull { it.uuid == a.uuid }?.displayName == "Alice 2Hop"
+		}
+	}
+
+	@Test
+	fun presenceBeacon_onConnectedVerifiedNeighbor_enforcesSignatureTimestampAndRateLimit() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000111")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000112")
+		network.markVerifiedPair(a, b)
+		network.connectAndAwait(a, b, expectAuthenticated = true)
+
+		val ts1 = System.currentTimeMillis() + 100
+		fun buildCustomBeacon(name: String, ts: Long, signer: MeshNode = a): ByteArray {
+			val uuidBytes = a.uuid.toByteArray(Charsets.UTF_8)
+			val nameBytes = name.toByteArray(Charsets.UTF_8)
+			val sig = signer.keyStore.signData("${a.uuid}:$name:$ts".toByteArray(Charsets.UTF_8))
+			return ByteBuffer.allocate(1 + 8 + 2 + uuidBytes.size + 2 + nameBytes.size + 2 + sig.size).apply {
+				put(PayloadType.PresenceBeacon.code)
+				putLong(ts)
+				putShort(uuidBytes.size.toShort())
+				put(uuidBytes)
+				putShort(nameBytes.size.toShort())
+				put(nameBytes)
+				putShort(sig.size.toShort())
+				put(sig)
+			}.array()
+		}
+
+		// 1. Valid signed beacon updates connected 1-hop verified neighbor
+		network.injectRawEnvelope(a, b, buildFloodEnvelope(SecureRandom().nextLong(), 4, buildCustomBeacon("Alice V1", ts1)))
+		awaitUntil { runBlocking { b.nodeDao.getNodeById(a.uuid)?.displayName } == "Alice V1" }
+
+		// 2. Burst within RATE_LIMIT_MS (500ms) is dropped by handleFloodEnvelope
+		network.injectRawEnvelope(
+			a,
+			b,
+			buildFloodEnvelope(SecureRandom().nextLong(), 4, buildCustomBeacon("Alice Burst", ts1 + 10))
+		)
+		Thread.sleep(150)
+		awaitUntil { !network.hasInFlightDeliveries() }
+		assertEquals("Alice V1", b.nodeDao.getNodeById(a.uuid)?.displayName)
+
+		// 3. After rate-limit window, stale timestamp (<= ts1) and invalid signature (wrong signer) are both rejected
+		Thread.sleep(550)
+		network.injectRawEnvelope(
+			a,
+			b,
+			buildFloodEnvelope(SecureRandom().nextLong(), 4, buildCustomBeacon("Alice Stale", ts1))
+		)
+		Thread.sleep(550)
+		network.injectRawEnvelope(
+			a,
+			b,
+			buildFloodEnvelope(SecureRandom().nextLong(), 4, buildCustomBeacon("Alice Forged", ts1 + 20, signer = b))
+		)
+		Thread.sleep(150)
+		awaitUntil { !network.hasInFlightDeliveries() }
+		assertEquals("Alice V1", b.nodeDao.getNodeById(a.uuid)?.displayName)
+
+		// 4. Subsequent valid newer signed beacon updates cleanly
+		Thread.sleep(550)
+		network.injectRawEnvelope(
+			a,
+			b,
+			buildFloodEnvelope(SecureRandom().nextLong(), 4, buildCustomBeacon("Alice V2", ts1 + 30))
+		)
+		awaitUntil {
+			runBlocking { b.nodeDao.getNodeById(a.uuid)?.displayName } == "Alice V2" &&
+				PeerRepository.peers.value.firstOrNull { it.uuid == a.uuid }?.displayName == "Alice V2"
+		}
 	}
 }

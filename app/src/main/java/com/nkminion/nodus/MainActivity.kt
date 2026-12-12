@@ -17,14 +17,36 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import androidx.lifecycle.lifecycleScope
 import com.nkminion.nodus.navigation.AppNavigation
 import com.nkminion.nodus.service.MeshService
 import com.nkminion.nodus.ui.LoginScreenContent
 import com.nkminion.nodus.ui.theme.NodusTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity()
 {
 	private var pendingChatPeerUuid by mutableStateOf<String?>(null)
+	private var isQuittingApp = false
+
+	private fun exitFromServiceQuit()
+	{
+		isQuittingApp = true
+		if (isFinishing || isDestroyed) return
+		try
+		{
+			finishAndRemoveTask()
+		}
+		catch (_: Exception)
+		{
+			finish()
+		}
+		if (!isFinishing)
+		{
+			finish()
+		}
+	}
+
 	private fun hasRequiredMeshPermissions(): Boolean
 	{
 		val required = mutableListOf(
@@ -46,12 +68,14 @@ class MainActivity : ComponentActivity()
 	}
 	private fun startMeshService()
 	{
+		if (isQuittingApp || MeshService.isQuitting) return
 		val serviceIntent = Intent(this, MeshService::class.java)
 		ContextCompat.startForegroundService(this, serviceIntent)
 	}
 	private val requestPermissionsLauncher = registerForActivityResult(
 		ActivityResultContracts.RequestMultiplePermissions()
 	) {
+		if (isQuittingApp || MeshService.isQuitting) return@registerForActivityResult
 		if (hasRequiredMeshPermissions())
 		{
 			startMeshService()
@@ -64,6 +88,13 @@ class MainActivity : ComponentActivity()
 	override fun onCreate(savedInstanceState: Bundle?)
 	{
 		super.onCreate(savedInstanceState)
+		isQuittingApp = false
+		MeshService.resetQuitState()
+		lifecycleScope.launch {
+			MeshService.quitEvents.collect {
+				exitFromServiceQuit()
+			}
+		}
 		pendingChatPeerUuid = intent?.getStringExtra("NAVIGATE_TO_PEER")
 		val missingPermissions = mutableListOf<String>()
 		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)
@@ -136,6 +167,11 @@ class MainActivity : ComponentActivity()
 	override fun onResume()
 	{
 		super.onResume()
+		if (isQuittingApp || MeshService.isQuitting)
+		{
+			if (MeshService.isQuitting) exitFromServiceQuit()
+			return
+		}
 		if (hasRequiredMeshPermissions())
 		{
 			val service = MeshService.instance
@@ -146,6 +182,11 @@ class MainActivity : ComponentActivity()
 	override fun onWindowFocusChanged(hasFocus: Boolean)
 	{
 		super.onWindowFocusChanged(hasFocus)
+		if (isQuittingApp || MeshService.isQuitting)
+		{
+			if (MeshService.isQuitting) exitFromServiceQuit()
+			return
+		}
 		if (hasFocus && MeshService.instance == null && hasRequiredMeshPermissions())
 		{
 			startMeshService()

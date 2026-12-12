@@ -43,7 +43,7 @@ fun AppNavigation(
 )
 {
 	LaunchedEffect(displayName) {
-		MeshService.instance?.currentSessionDisplayName = displayName
+		MeshService.instance?.updateSessionDisplayName(displayName)
 	}
 
 	val context = LocalContext.current
