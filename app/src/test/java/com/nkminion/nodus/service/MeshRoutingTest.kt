@@ -25,8 +25,12 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.nio.ByteBuffer
 import java.security.SecureRandom
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -1155,6 +1159,120 @@ class MeshRoutingTest {
 		awaitUntil {
 			runBlocking { b.nodeDao.getNodeById(a.uuid)?.displayName } == "Alice V2" &&
 				PeerRepository.peers.value.firstOrNull { it.uuid == a.uuid }?.displayName == "Alice V2"
+		}
+	}
+
+	@Test
+	fun chatBoundaries_blankAndOver256RejectedOnSend_oversizedDecryptedDroppedOnReceive() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000501")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000502")
+		network.markVerifiedPair(a, b)
+		seedRatchetPair(a, b)
+		network.connectAndAwait(a, b, expectAuthenticated = true)
+
+		val sendResults = mutableListOf<String?>()
+		a.service.sendEncryptedMessage(b.uuid, "") { sendResults.add(it) }
+		a.service.sendEncryptedMessage(b.uuid, "   \n\t  ") { sendResults.add(it) }
+		a.service.sendEncryptedMessage(b.uuid, "a".repeat(257)) { sendResults.add(it) }
+
+		assertEquals(listOf<String?>(null, null, null), sendResults)
+		assertTrue(a.messageDao.allMessages().isEmpty())
+		assertTrue(network.traces.none { it.innerType == PayloadType.ChatMessage })
+		assertEquals(0, a.keyStore.getRatchetState(b.uuid)?.sendCount)
+
+		// Exact 256-char trimmed message succeeds (also initializes A's sendChainKey for the next check)
+		val exact256Result = AtomicReference<String?>()
+		a.service.sendEncryptedMessage(b.uuid, "  " + "m".repeat(256) + "  ") { exact256Result.set(it) }
+		awaitUntil {
+			exact256Result.get() != null &&
+				b.messageDao.allMessages().any { it.content == "m".repeat(256) }
+		}
+
+		// Forge a valid ratchet-encrypted packet whose plaintext is 257 chars (bypassing sender take(256))
+		val stateA = a.keyStore.getRatchetState(b.uuid)!!
+		val mac = Mac.getInstance("HmacSHA256").apply {
+			init(SecretKeySpec(stateA.sendChainKey!!, "HmacSHA256"))
+		}
+		val msgKey = mac.doFinal(byteArrayOf(0x02))
+		val headerBytes = ByteBuffer.allocate(2 + stateA.dhsPublic.size + 4 + 4).apply {
+			putShort(stateA.dhsPublic.size.toShort())
+			put(stateA.dhsPublic)
+			putInt(stateA.prevChainLen)
+			putInt(stateA.sendCount)
+		}.array()
+		val oversizedMsgId = UUID.randomUUID()
+		val aad = "$oversizedMsgId:${a.uuid}:${b.uuid}".toByteArray(Charsets.UTF_8)
+		val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+			init(Cipher.ENCRYPT_MODE, SecretKeySpec(msgKey, "AES"))
+			updateAAD(headerBytes + aad)
+		}
+		val ratchetPacket = headerBytes + cipher.iv + cipher.doFinal("z".repeat(257).toByteArray(Charsets.UTF_8))
+		val oversizedChatBody = TestPacketBuilders.buildChatMessagePacket(oversizedMsgId, a.uuid, b.uuid, ratchetPacket)
+
+		val recvCountBefore = b.keyStore.getRatchetState(a.uuid)!!.recvCount
+		Thread.sleep(550)
+		network.traces.clear()
+		network.injectRawEnvelope(a, b, buildFloodEnvelope(SecureRandom().nextLong(), 4, oversizedChatBody))
+		awaitUntil { !network.hasInFlightDeliveries() }
+		Thread.sleep(150)
+
+		assertEquals(1, b.messageDao.allMessages().size)
+		assertEquals(recvCountBefore, b.keyStore.getRatchetState(a.uuid)?.recvCount)
+		assertTrue(network.traces.none { it.innerType == PayloadType.ChatAck })
+	}
+
+	@Test
+	fun chatAck_tamperedSignatureOrWrongSender_leavesStatusAsSent() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000511")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000512")
+		val c = network.createNode("Charlie", "00000000-0000-0000-0000-000000000513")
+
+		network.markVerifiedPair(a, b)
+		network.markVerifiedPair(a, c)
+		seedRatchetPair(a, b)
+		network.connectAndAwait(a, b, expectAuthenticated = true)
+		network.connectAndAwait(a, c, expectAuthenticated = true)
+
+		// Drop legitimate ACK from B -> A so message stays SENT on A
+		network.packetInterceptor = { trace ->
+			if (trace.fromUuid == b.uuid && trace.toUuid == a.uuid && trace.innerType == PayloadType.ChatAck) {
+				InterceptAction.Drop
+			} else {
+				InterceptAction.Deliver
+			}
+		}
+
+		val msgIdRef = AtomicReference<String?>(null)
+		a.service.sendEncryptedMessage(b.uuid, "check-ack-auth") { msgIdRef.set(it) }
+		awaitUntil {
+			msgIdRef.get() != null &&
+				b.messageDao.allMessages().any { it.content == "check-ack-auth" } &&
+				!network.hasInFlightDeliveries()
+		}
+		val msgUuid = UUID.fromString(msgIdRef.get()!!)
+		assertEquals("SENT", a.messageDao.allMessages().single { it.messageId == msgUuid.toString() }.status)
+
+		val rng = SecureRandom()
+		val validAckFromB = TestPacketBuilders.buildSignedChatAck(msgUuid, b.uuid, a.uuid, b.keyStore)
+		val tamperedSigAck = validAckFromB.copyOf().apply {
+			this[lastIndex] = (this[lastIndex].toInt() xor 0xFF).toByte()
+		}
+		val wrongKeyForB = TestPacketBuilders.buildSignedChatAck(msgUuid, b.uuid, a.uuid, c.keyStore)
+		val wrongSenderValidSig = TestPacketBuilders.buildSignedChatAck(msgUuid, c.uuid, a.uuid, c.keyStore)
+
+		network.injectRawEnvelope(b, a, buildFloodEnvelope(rng.nextLong(), 4, tamperedSigAck))
+		network.injectRawEnvelope(b, a, buildFloodEnvelope(rng.nextLong(), 4, wrongKeyForB))
+		network.injectRawEnvelope(c, a, buildFloodEnvelope(rng.nextLong(), 4, wrongSenderValidSig))
+		Thread.sleep(100)
+		awaitUntil { !network.hasInFlightDeliveries() }
+
+		assertEquals("SENT", a.messageDao.allMessages().single { it.messageId == msgUuid.toString() }.status)
+
+		// Genuine ChatAck from B updates status to DELIVERED
+		network.packetInterceptor = { InterceptAction.Deliver }
+		network.injectRawEnvelope(b, a, buildFloodEnvelope(rng.nextLong(), 4, validAckFromB))
+		awaitUntil {
+			a.messageDao.allMessages().single { it.messageId == msgUuid.toString() }.status == "DELIVERED"
 		}
 	}
 }

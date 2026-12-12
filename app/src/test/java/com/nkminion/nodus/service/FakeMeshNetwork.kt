@@ -215,6 +215,7 @@ internal class FakeMeshTransport(
 
 	val endpointLifecycleCallbacks = ConcurrentHashMap<String, ConnectionLifecycleCallback>()
 	val endpointPayloadCallbacks = ConcurrentHashMap<String, PayloadCallback>()
+	val rejectedEndpoints = CopyOnWriteArrayList<String>()
 
 	override fun sendPayload(endpointId: String, payload: Payload): Task<Void> {
 		val bytes = payload.asBytes() ?: return Tasks.forResult(null)
@@ -233,6 +234,7 @@ internal class FakeMeshTransport(
 	}
 
 	override fun rejectConnection(endpointId: String): Task<Void> {
+		rejectedEndpoints.add(endpointId)
 		network.onConnectionRejected(ownerUuid, endpointId)
 		return Tasks.forResult(null)
 	}

@@ -1,5 +1,6 @@
 package com.nkminion.nodus.service
 
+import com.nkminion.nodus.data.PayloadType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -115,5 +116,15 @@ class MeshValidationTest {
 		// Dropping trailing split surrogate exposes preceding space -> also trimmed
 		val spaceBeforeSplitEmoji = "a".repeat(62) + " " + emoji
 		assertEquals("a".repeat(62), MeshService.sanitizeDisplayName(spaceBeforeSplitEmoji))
+	}
+
+	@Test
+	fun payloadType_fromByte_roundTripsKnownEntriesAndReturnsNullForUnknown() {
+		for (type in PayloadType.entries) {
+			assertEquals(type, PayloadType.fromByte(type.code))
+		}
+		assertNull(PayloadType.fromByte(0x00))
+		assertNull(PayloadType.fromByte(0x7F))
+		assertNull(PayloadType.fromByte((-1).toByte()))
 	}
 }

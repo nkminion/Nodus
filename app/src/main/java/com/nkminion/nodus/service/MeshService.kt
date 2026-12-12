@@ -300,7 +300,7 @@ class MeshService : Service()
 						initiatingEndpoints.containsValue(uuid) ||
 						discoveredEndpoints.containsValue(uuid)
 					val lastBeacon = peerLastSeen[uuid]
-					val hasFreshBeacon = lastBeacon != null && (System.currentTimeMillis() - lastBeacon) <= STALE_PEER_TIMEOUT_MS
+					val hasFreshBeacon = lastBeacon != null && (System.currentTimeMillis() - lastBeacon) <= stalePeerTimeoutMs
 					if (!hasOtherRef && !hasFreshBeacon)
 					{
 						peerLastSeen.remove(uuid)
@@ -412,7 +412,7 @@ class MeshService : Service()
 						initiatingEndpoints.containsValue(uuid) ||
 						discoveredEndpoints.containsValue(u)
 					val lastBeacon = peerLastSeen[u]
-					val hasFreshBeacon = lastBeacon != null && (System.currentTimeMillis() - lastBeacon) <= STALE_PEER_TIMEOUT_MS
+					val hasFreshBeacon = lastBeacon != null && (System.currentTimeMillis() - lastBeacon) <= stalePeerTimeoutMs
 					if (!hasOtherRef && !hasFreshBeacon)
 					{
 						peerLastSeen.remove(u)
@@ -527,7 +527,7 @@ class MeshService : Service()
 								}
 								val now = System.currentTimeMillis()
 								val lastKex = lastKeyExchangeTime[endpointId] ?: 0L
-								if (now - lastKex < 2000L)
+								if (now - lastKex < unsolicitedKexCooldownMs)
 								{
 									Log.w("MeshService", "Rate-limited unsolicited KeyExchange from $peerUUID")
 									return@synchronized false
@@ -978,11 +978,55 @@ class MeshService : Service()
 	@VisibleForTesting
 	internal var sasDialogTimeoutMs: Long = 45_000L
 
+	@Volatile
+	@VisibleForTesting
+	internal var authChallengeTimeoutMs: Long = 5_000L
+
+	@Volatile
+	@VisibleForTesting
+	internal var mutualVerifyFallbackMs: Long = 4_000L
+
+	@Volatile
+	@VisibleForTesting
+	internal var unsolicitedKexCooldownMs: Long = 2_000L
+
+	@Volatile
+	@VisibleForTesting
+	internal var beaconIntervalMs: Long = BEACON_INTERVAL_MS
+
+	@Volatile
+	@VisibleForTesting
+	internal var stalePeerTimeoutMs: Long = STALE_PEER_TIMEOUT_MS
+
 	@VisibleForTesting
 	internal fun activeLocalKeyPairCount(): Int = synchronized(sasStateLock) { localKeyPairs.size }
 
 	@VisibleForTesting
+	internal fun hasActiveSessionKey(uuid: String): Boolean = synchronized(sasStateLock) {
+		activeSessionKeys.containsKey(uuid)
+	}
+
+	@VisibleForTesting
+	internal fun hasPendingPeerIdentity(uuid: String): Boolean = synchronized(sasStateLock) {
+		pendingPeerIdentities.containsKey(uuid)
+	}
+
+	@VisibleForTesting
 	internal fun isEndpointAuthenticated(endpointId: String): Boolean = endpointId in authenticatedEndpoints
+
+	@VisibleForTesting
+	internal fun isAuthInProgress(endpointId: String): Boolean = endpointId in authInProgress
+
+	@VisibleForTesting
+	internal fun pendingFloodQueueSize(endpointId: String): Int = synchronized(authStateLock) {
+		pendingFloodQueue[endpointId]?.size ?: 0
+	}
+
+	@VisibleForTesting
+	internal fun trackedPeerCount(): Int = peerLastSeen.size
+
+	@VisibleForTesting
+	internal fun restartPresenceBeaconLoopForTest() = startPresenceBeaconLoop()
 
 	@VisibleForTesting
 	internal fun isNodeVerified(uuid: String): Boolean = uuid in verifiedNodes
@@ -1438,7 +1482,7 @@ class MeshService : Service()
 				val selfJob = coroutineContext[Job]
 				try
 				{
-					delay(4000L.milliseconds)
+					delay(mutualVerifyFallbackMs.milliseconds)
 					val endpointId = connectedEndpoints.entries.firstOrNull { it.value == targetUuid }?.key
 					if (endpointId == null)
 					{
@@ -1760,7 +1804,7 @@ class MeshService : Service()
 		beaconJob = serviceScope.launch {
 			while (isActive)
 			{
-				delay(BEACON_INTERVAL_MS.milliseconds)
+				delay(beaconIntervalMs.milliseconds)
 				if (!isAdvertising.get() || !isDiscovering.get()) startMesh()
 				val now = System.currentTimeMillis()
 				val directUuids = connectedEndpoints.values.toSet()
@@ -1768,7 +1812,7 @@ class MeshService : Service()
 					val isDirectOrPending = uuid in directUuids ||
 						discoveredEndpoints.containsValue(uuid) ||
 						initiatingEndpoints.containsValue(uuid)
-					val isStale = !isDirectOrPending && (now - lastSeen) > STALE_PEER_TIMEOUT_MS
+					val isStale = !isDirectOrPending && (now - lastSeen) > stalePeerTimeoutMs
 					if (isStale)
 					{
 						PeerRepository.removePeerByUUID(uuid)
@@ -1816,7 +1860,8 @@ class MeshService : Service()
 		return sentCount > 0
 	}
 
-	private fun handleFloodEnvelope(fromEndpointId: String, body: ByteArray, bypassRateLimit: Boolean = false): Job?
+	@VisibleForTesting
+	internal fun handleFloodEnvelope(fromEndpointId: String, body: ByteArray, bypassRateLimit: Boolean = false): Job?
 	{
 		val neighborUuid = connectedEndpoints[fromEndpointId] ?: return null
 		val shouldDrop = synchronized(authStateLock) {
@@ -2646,7 +2691,7 @@ class MeshService : Service()
 			authInProgress.add(endpointId)
 			authTimeoutJobs.remove(endpointId)?.cancel()
 			authTimeoutJobs[endpointId] = serviceScope.launch {
-				delay(5000L.milliseconds)
+				delay(authChallengeTimeoutMs.milliseconds)
 				val timedOut = synchronized(authStateLock) {
 					if (endpointId !in authenticatedEndpoints && connectedEndpoints.containsKey(endpointId))
 					{

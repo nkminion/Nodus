@@ -697,4 +697,66 @@ class CryptoManagerTest {
 		assertEquals("reply", decReply)
 		assertTrue(a3.initializedFromReply)
 	}
+
+	@Test
+	fun ratchet_wrongAadAndInOrderReplayAcrossEpochs_failWithoutMutatingState() {
+		var (alice, bob) = initRatchetPair()
+		val aad = "conv-1".toByteArray(Charsets.UTF_8)
+		val wrongAad = "conv-2".toByteArray(Charsets.UTF_8)
+
+		// Epoch 1: Alice sends a0 -> Bob receives a0
+		val (a1, a0) = CryptoManager.ratchetEncrypt(alice, "epoch1-a0", aad)
+		alice = a1
+		val (b1, decA0) = CryptoManager.ratchetDecrypt(bob, a0, aad)
+		bob = b1
+		assertEquals("epoch1-a0", decA0)
+
+		// Epoch 2: Bob replies b0 -> Alice sends a1 (missed/skipped) & a2 -> Bob receives a2 (creates skippedKey for a1)
+		val (b2, b0) = CryptoManager.ratchetEncrypt(bob, "epoch2-b0", aad)
+		bob = b2
+		val (a2State, _) = CryptoManager.ratchetDecrypt(alice, b0, aad)
+		val (a3State, a1Pkt) = CryptoManager.ratchetEncrypt(a2State, "epoch2-a1-missed", aad)
+		val (a4State, a2Pkt) = CryptoManager.ratchetEncrypt(a3State, "epoch2-a2", aad)
+		val (a5State, a3Pkt) = CryptoManager.ratchetEncrypt(a4State, "epoch2-a3-next", aad)
+		alice = a5State
+
+		val (b3, decA2) = CryptoManager.ratchetDecrypt(bob, a2Pkt, aad)
+		bob = b3
+		assertEquals("epoch2-a2", decA2)
+		assertEquals(1, bob.skippedKeys.size)
+
+		// Snapshot Bob's exact state (including skippedKeys map copy)
+		val bobSnapshot = bob.copy(
+			dhsPrivate = bob.dhsPrivate.copyOf(),
+			dhsPublic = bob.dhsPublic.copyOf(),
+			dhrPublic = bob.dhrPublic?.copyOf(),
+			rootKey = bob.rootKey.copyOf(),
+			sendChainKey = bob.sendChainKey?.copyOf(),
+			recvChainKey = bob.recvChainKey?.copyOf(),
+			skippedKeys = bob.skippedKeys.mapValuesTo(mutableMapOf()) { (_, v) -> v.copyOf() }
+		)
+
+		// Replaying prior-epoch a0, current-epoch a2, or passing wrong AAD on a3 must fail without mutating state
+		assertThrows(AEADBadTagException::class.java) {
+			CryptoManager.ratchetDecrypt(bob, a0, aad)
+		}
+		assertEquals(bobSnapshot, bob)
+
+		assertThrows(AEADBadTagException::class.java) {
+			CryptoManager.ratchetDecrypt(bob, a2Pkt, aad)
+		}
+		assertEquals(bobSnapshot, bob)
+
+		assertThrows(AEADBadTagException::class.java) {
+			CryptoManager.ratchetDecrypt(bob, a3Pkt, wrongAad)
+		}
+		assertEquals(bobSnapshot, bob)
+
+		// Genuine skipped a1 and next valid a3 still decrypt cleanly
+		val (b4, decA1) = CryptoManager.ratchetDecrypt(bob, a1Pkt, aad)
+		assertEquals("epoch2-a1-missed", decA1)
+		val (b5, decA3) = CryptoManager.ratchetDecrypt(b4, a3Pkt, aad)
+		assertEquals("epoch2-a3-next", decA3)
+		assertTrue(b5.skippedKeys.isEmpty())
+	}
 }
