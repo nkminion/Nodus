@@ -469,10 +469,18 @@ class MeshSasTest {
 		val originalEpAB = a.service.connectedEndpointFor(b.uuid)!!
 
 		val advCallback = a.transport.advertisingCallback!!
-		advCallback.onConnectionInitiated("ep-dup-b", ConnectionInfo(b.uuid, "tok-dup", true))
-		advCallback.onConnectionInitiated("ep-self", ConnectionInfo(a.uuid, "tok-self", true))
-		advCallback.onConnectionInitiated("ep-upper", ConnectionInfo("00000000-0000-0000-0000-00000000034F", "tok-up", true))
-		advCallback.onConnectionInitiated("ep-bad", ConnectionInfo("not-a-canonical-uuid", "tok-bad", true))
+		@Suppress("DEPRECATION")
+		val dupInfo = ConnectionInfo(b.uuid, "tok-dup", true)
+		@Suppress("DEPRECATION")
+		val selfInfo = ConnectionInfo(a.uuid, "tok-self", true)
+		@Suppress("DEPRECATION")
+		val upperInfo = ConnectionInfo("00000000-0000-0000-0000-00000000034F", "tok-up", true)
+		@Suppress("DEPRECATION")
+		val badInfo = ConnectionInfo("not-a-canonical-uuid", "tok-bad", true)
+		advCallback.onConnectionInitiated("ep-dup-b", dupInfo)
+		advCallback.onConnectionInitiated("ep-self", selfInfo)
+		advCallback.onConnectionInitiated("ep-upper", upperInfo)
+		advCallback.onConnectionInitiated("ep-bad", badInfo)
 
 		assertTrue("ep-dup-b" in a.transport.rejectedEndpoints)
 		assertTrue("ep-self" in a.transport.rejectedEndpoints)

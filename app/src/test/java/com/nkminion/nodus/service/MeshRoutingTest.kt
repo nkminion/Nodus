@@ -540,13 +540,14 @@ class MeshRoutingTest {
 		b.service.currentSessionDisplayName = "Bob Renamed"
 		network.connectAndAwait(a, b, expectAuthenticated = true)
 
+		awaitUntil {
+			runBlocking { a.nodeDao.getNodeById(b.uuid)?.displayName } == "Bob Renamed" &&
+				PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.let {
+					it.displayName == "Bob Renamed" && it.isVerified
+				} == true &&
+				!network.hasInFlightDeliveries()
+		}
 		assertTrue(network.traces.none { it.innerType == PayloadType.PresenceBeacon })
-		assertEquals("Bob Renamed", a.nodeDao.getNodeById(b.uuid)?.displayName)
-		assertEquals(
-			"Bob Renamed",
-			PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.displayName
-		)
-		assertEquals(true, PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.isVerified)
 	}
 
 	@Test
@@ -594,8 +595,11 @@ class MeshRoutingTest {
 
 		// Releasing valid held VerifyResponse now succeeds cleanly
 		network.releaseHeldPacket(0)
-		awaitUntil { a.service.isEndpointAuthenticated(epAB) && b.service.isEndpointAuthenticated(b.service.connectedEndpointFor(a.uuid)!!) }
-		assertEquals("Bob Fresh", a.nodeDao.getNodeById(b.uuid)?.displayName)
+		awaitUntil {
+			a.service.isEndpointAuthenticated(epAB) &&
+				b.service.isEndpointAuthenticated(b.service.connectedEndpointFor(a.uuid)!!) &&
+				runBlocking { a.nodeDao.getNodeById(b.uuid)?.displayName } == "Bob Fresh"
+		}
 
 		// Now test tampered display name on reconnect -> signature fails and disconnects
 		a.transport.disconnectFromEndpoint(epAB)
@@ -605,17 +609,22 @@ class MeshRoutingTest {
 
 		network.packetInterceptor = { trace ->
 			if (trace.fromUuid == b.uuid && trace.toUuid == a.uuid && trace.outerType == PayloadType.VerifyResponse) {
-				val tampered = trace.bytes.copyOf()
-				// byte[0]=type, [1..2]=nameLen, [3..10]="Bob Real"
-				tampered[3] = 'M'.code.toByte()
-				InterceptAction.Tamper(tampered)
+				InterceptAction.Hold
 			} else {
 				InterceptAction.Deliver
 			}
 		}
 
 		network.connectAndAwait(a, b, expectAuthenticated = false)
-		awaitUntil { a.service.connectedEndpointFor(b.uuid) == null }
+		awaitUntil { network.heldPackets.size == 1 }
+		val heldValid = network.heldPackets.removeAt(0)
+		val tamperedBytes = heldValid.bytes.copyOf().apply {
+			// byte[0]=type, [1..2]=nameLen, [3..10]="Bob Real"
+			this[3] = 'M'.code.toByte()
+		}
+		heldValid.targetNode.transport.endpointPayloadCallbacks[heldValid.receiverEndpointId]!!
+			.onPayloadReceived(heldValid.receiverEndpointId, Payload.fromBytes(tamperedBytes))
+		awaitUntil { a.service.connectedEndpointFor(b.uuid) == null && !network.hasInFlightDeliveries() }
 		assertEquals("Bob", a.nodeDao.getNodeById(b.uuid)?.displayName)
 	}
 
@@ -646,6 +655,10 @@ class MeshRoutingTest {
 
 		// Empty/whitespace after sanitization -> auth succeeds, stored name kept
 		reconnectWithSignedVerifyResponse(" \n\t ".toByteArray(Charsets.UTF_8))
+		awaitUntil {
+			PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.isVerified == true &&
+				!network.hasInFlightDeliveries()
+		}
 		assertEquals("Bob", a.nodeDao.getNodeById(b.uuid)?.displayName)
 		assertEquals("Bob", PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.displayName)
 
@@ -655,8 +668,12 @@ class MeshRoutingTest {
 
 		// Exact 256-byte UTF-8 boundary -> accepted by parser, sanitized/truncated to 64 chars
 		reconnectWithSignedVerifyResponse("z".repeat(256).toByteArray(Charsets.UTF_8))
-		assertEquals("z".repeat(64), a.nodeDao.getNodeById(b.uuid)?.displayName)
-		assertEquals("z".repeat(64), PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.displayName)
+		awaitUntil {
+			runBlocking { a.nodeDao.getNodeById(b.uuid)?.displayName } == "z".repeat(64) &&
+				PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.let {
+					it.displayName == "z".repeat(64) && it.isVerified
+				} == true
+		}
 	}
 
 	@Test
