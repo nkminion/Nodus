@@ -1,5 +1,6 @@
 package com.nkminion.nodus.service
 
+import android.content.Intent
 import android.os.Looper
 import com.google.android.gms.nearby.connection.ConnectionInfo
 import com.google.android.gms.nearby.connection.Payload
@@ -21,6 +22,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.nio.ByteBuffer
@@ -1274,5 +1276,152 @@ class MeshRoutingTest {
 		awaitUntil {
 			a.messageDao.allMessages().single { it.messageId == msgUuid.toString() }.status == "DELIVERED"
 		}
+	}
+
+	@Test
+	fun largerUuidPeer_reconnectsViaFallbackAfterQuitWithoutSmallerUuidRediscovery_andSyncsName() = runBlocking {
+		// A has smaller UUID, B has larger UUID
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000521")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000522")
+		network.markVerifiedPair(a, b)
+		network.connectAndAwait(a, b, expectAuthenticated = true)
+
+		val epAB = a.service.connectedEndpointFor(b.uuid)!!
+		val epBA = b.service.connectedEndpointFor(a.uuid)!!
+
+		// Simulate disconnect + endpoint loss on A so A does NOT rediscover B
+		a.transport.disconnectFromEndpoint(epAB)
+		a.transport.discoveryCallback?.onEndpointLost(epAB)
+		awaitUntil {
+			a.service.connectedEndpointFor(b.uuid) == null &&
+				b.service.connectedEndpointFor(a.uuid) == null &&
+				a.service.discoveredEndpointCount() == 0
+		}
+
+		// B quits via ACTION_STOP_SERVICE, updates name, and restarts quickly in the same process
+		val app = RuntimeEnvironment.getApplication()
+		val stopIntent = Intent(app, MeshService::class.java).apply {
+			action = "ACTION_STOP_SERVICE"
+		}
+		b.service.onStartCommand(stopIntent, 0, 1)
+		shadowOf(Looper.getMainLooper()).idle()
+		assertTrue(MeshService.isQuitting)
+		assertNull(b.service.connectedEndpointFor(a.uuid))
+		assertFalse(b.service.isEndpointAuthenticated(epBA))
+		assertEquals(0, b.service.discoveredEndpointCount())
+
+		b.service.reconnectFallbackDelayMs = 100L
+		b.service.currentSessionDisplayName = "Bob Relaunched"
+		b.service.onStartCommand(Intent(app, MeshService::class.java), 0, 2)
+		assertFalse(MeshService.isQuitting)
+
+		// Only B receives onEndpointFound for A; A never rediscovers B
+		network.simulateSingleDiscovery(discoverer = b, target = a)
+		assertEquals(0, a.service.discoveredEndpointCount())
+
+		// Wait past B's 100ms fallback for B to initiate, authenticate, and push updated name in VerifyResponse
+		awaitUntil(timeoutMs = 3000L) {
+			a.service.isEndpointAuthenticated("ep-Alice-to-Bob") &&
+				b.service.isEndpointAuthenticated("ep-Bob-to-Alice") &&
+				runBlocking { a.nodeDao.getNodeById(b.uuid)?.displayName } == "Bob Relaunched"
+		}
+		assertEquals(0, a.service.discoveredEndpointCount())
+		assertEquals(
+			"Bob Relaunched",
+			PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.displayName
+		)
+	}
+
+	@Test
+	fun transientConnectionFailure_retriesOnBeaconTickAndAuthenticatesCleanly() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000531")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000532")
+		network.markVerifiedPair(a, b)
+
+		b.service.reconnectFallbackDelayMs = 60_000L
+		a.service.beaconIntervalMs = 80L
+		a.service.restartPresenceBeaconLoopForTest()
+
+		// Fail A's initial immediate requestConnection; A's beacon loop tick must retry and connect
+		a.transport.nextRequestConnectionFailure = RuntimeException("transient Nearby failure")
+		network.simulateSingleDiscovery(discoverer = a, target = b)
+		shadowOf(Looper.getMainLooper()).idle()
+
+		assertEquals(0, a.service.pendingConnectionCount())
+		assertNull(a.service.connectedEndpointFor(b.uuid))
+
+		awaitUntil(timeoutMs = 3000L) {
+			shadowOf(Looper.getMainLooper()).idle()
+			a.service.isEndpointAuthenticated("ep-Alice-to-Bob") &&
+				b.service.isEndpointAuthenticated("ep-Bob-to-Alice")
+		}
+		assertEquals(0, a.service.pendingConnectionCount())
+	}
+
+	@Test
+	fun quitAction_clearsAllConnectionAndDiscoveryMaps_andSameInstanceRelaunchReconnects() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000541")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000542")
+		val c = network.createNode("Charlie", "00000000-0000-0000-0000-000000000543")
+
+		network.markVerifiedPair(a, b)
+		network.connectAndAwait(a, b, expectAuthenticated = true)
+		network.connectAndAwait(a, c, expectAuthenticated = false)
+
+		val epAB = a.service.connectedEndpointFor(b.uuid)!!
+		val epAC = a.service.connectedEndpointFor(c.uuid)!!
+
+		// Populate active SAS state on A before Quit App
+		network.packetInterceptor = { trace ->
+			if (trace.fromUuid == c.uuid && trace.toUuid == a.uuid && trace.outerType == PayloadType.KeyExchange) {
+				InterceptAction.Hold
+			} else {
+				InterceptAction.Deliver
+			}
+		}
+		a.service.startKeyExchange(epAC)
+		awaitUntil { network.heldPackets.size == 1 && PeerRepository.activeSasVerification.value != null }
+		PeerRepository.clearSasVerification()
+		network.packetInterceptor = { InterceptAction.Deliver }
+		network.releaseHeldPacket(0)
+		awaitUntil { PeerRepository.activeSasVerification.value?.peerUuid == c.uuid }
+
+		assertNotNull(a.service.connectedEndpointFor(b.uuid))
+		assertTrue(a.service.isEndpointAuthenticated(epAB))
+		assertTrue(a.service.discoveredEndpointCount() > 0)
+		assertTrue(a.service.authenticatedEndpointCount() > 0)
+		assertTrue(a.service.hasActiveSessionKey(c.uuid))
+
+		val app = RuntimeEnvironment.getApplication()
+		val stopIntent = Intent(app, MeshService::class.java).apply {
+			action = "ACTION_STOP_SERVICE"
+		}
+		a.service.onStartCommand(stopIntent, 0, 1)
+		shadowOf(Looper.getMainLooper()).idle()
+
+		assertTrue(MeshService.isQuitting)
+		assertNull(a.service.connectedEndpointFor(b.uuid))
+		assertNull(a.service.connectedEndpointFor(c.uuid))
+		assertFalse(a.service.isEndpointAuthenticated(epAB))
+		assertEquals(0, a.service.discoveredEndpointCount())
+		assertEquals(0, a.service.initiatingEndpointCount())
+		assertEquals(0, a.service.authenticatedEndpointCount())
+		assertEquals(0, a.service.pendingConnectionCount())
+		assertEquals(0, a.service.activeLocalKeyPairCount())
+		assertFalse(a.service.hasActiveSessionKey(c.uuid))
+		assertFalse(a.service.hasPendingPeerIdentity(c.uuid))
+		assertNull(PeerRepository.activeSasVerification.value)
+		assertTrue(PeerRepository.peers.value.isEmpty())
+
+		// Clean B's side of the old link, then relaunch the exact same service instance A
+		b.transport.disconnectFromEndpoint("ep-Bob-to-Alice")
+		awaitUntil { b.service.connectedEndpointFor(a.uuid) == null && !network.hasInFlightDeliveries() }
+
+		a.service.onStartCommand(Intent(app, MeshService::class.java), 0, 2)
+		assertFalse(MeshService.isQuitting)
+
+		network.connectAndAwait(a, b, expectAuthenticated = true)
+		assertTrue(a.service.isEndpointAuthenticated("ep-Alice-to-Bob"))
+		assertTrue(b.service.isEndpointAuthenticated("ep-Bob-to-Alice"))
 	}
 }

@@ -164,6 +164,7 @@ class MeshService : Service()
 	private val authTimeoutJobs = ConcurrentHashMap<String, Job>()
 	private val pendingFloodQueue = ConcurrentHashMap<String, MutableList<ByteArray>>()
 	private val pendingConnections = ConcurrentHashMap.newKeySet<String>()
+	private val reconnectFallbackJobs = ConcurrentHashMap<String, Job>()
 	private val peerLastSeen = ConcurrentHashMap<String, Long>()
 	private val localKeyPairs = ConcurrentHashMap<String, KeyPair>()
 	private val pendingKexInitiations = ConcurrentHashMap.newKeySet<String>()
@@ -255,12 +256,33 @@ class MeshService : Service()
 			}
 		}
 	}
+	private fun tryRequestConnection(endpointId: String, peerUuid: String)
+	{
+		if (isQuitting || !::meshTransport.isInitialized) return
+		if (peerUuid == myUUID || !isCanonicalUuid(peerUuid)) return
+		val shouldRequest = synchronized(authStateLock) {
+			!isQuitting &&
+				peerUuid !in connectedEndpoints.values &&
+				peerUuid !in initiatingEndpoints.values &&
+				pendingConnections.add(endpointId)
+		}
+		if (!shouldRequest) return
+		meshTransport.requestConnection(
+			myUUID,
+			endpointId,
+			connectionLifecycleCallback
+		).addOnFailureListener { e ->
+			pendingConnections.remove(endpointId)
+			Log.e("MeshService", "requestConnection failed for $endpointId: ${e.message}")
+		}
+	}
+
 	private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback()
 	{
 		override fun onEndpointFound(endpointId:String, info: DiscoveredEndpointInfo)
 		{
 			val peerUUID = info.endpointName
-			if (peerUUID == myUUID || !isCanonicalUuid(peerUUID)) return
+			if (isQuitting || peerUUID == myUUID || !isCanonicalUuid(peerUUID)) return
 			discoveredEndpoints[endpointId] = peerUUID
 
 			serviceScope.launch {
@@ -276,15 +298,33 @@ class MeshService : Service()
 				}
 			}
 
-			if (myUUID < peerUUID && pendingConnections.add(endpointId))
+			if (myUUID < peerUUID)
 			{
-				meshTransport.requestConnection(
-					myUUID,
-					endpointId,
-					connectionLifecycleCallback
-				).addOnFailureListener { e ->
-					pendingConnections.remove(endpointId)
-					Log.e("MeshService", "requestConnection failed for $endpointId: ${e.message}")
+				tryRequestConnection(endpointId, peerUUID)
+			}
+			else
+			{
+				reconnectFallbackJobs.remove(endpointId)?.cancel()
+				reconnectFallbackJobs[endpointId] = serviceScope.launch {
+					val selfJob = coroutineContext[Job]
+					try
+					{
+						delay(reconnectFallbackDelayMs.milliseconds)
+						val shouldFallbackConnect = synchronized(authStateLock) {
+							!isQuitting &&
+								discoveredEndpoints[endpointId] == peerUUID &&
+								peerUUID !in connectedEndpoints.values &&
+								peerUUID !in initiatingEndpoints.values
+						}
+						if (shouldFallbackConnect)
+						{
+							tryRequestConnection(endpointId, peerUUID)
+						}
+					}
+					finally
+					{
+						if (selfJob != null) reconnectFallbackJobs.remove(endpointId, selfJob)
+					}
 				}
 			}
 			Log.d("MeshService", "Endpoint found: $endpointId (${peerUUID})")
@@ -293,6 +333,7 @@ class MeshService : Service()
 		override fun onEndpointLost(endpointId: String)
 		{
 			Log.d("MeshService", "Endpoint lost: $endpointId")
+			reconnectFallbackJobs.remove(endpointId)?.cancel()
 			pendingConnections.remove(endpointId)
 			discoveredEndpoints.remove(endpointId)?.let { uuid ->
 				synchronized(authStateLock) {
@@ -334,6 +375,7 @@ class MeshService : Service()
 		override fun onConnectionResult(endpointId: String, result: ConnectionResolution)
 		{
 			pendingConnections.remove(endpointId)
+			reconnectFallbackJobs.remove(endpointId)?.cancel()
 			val remoteUuid = initiatingEndpoints.remove(endpointId) ?: discoveredEndpoints[endpointId]
 			if (result.status.isSuccess && remoteUuid != null)
 			{
@@ -388,6 +430,7 @@ class MeshService : Service()
 		override fun onDisconnected(endpointId: String)
 		{
 			Log.d("MeshService", "Disconnected from: $endpointId")
+			reconnectFallbackJobs.remove(endpointId)?.cancel()
 			pendingConnections.remove(endpointId)
 			initiatingEndpoints.remove(endpointId)
 			endpointAuthTokens.remove(endpointId)
@@ -998,6 +1041,10 @@ class MeshService : Service()
 	@VisibleForTesting
 	internal var stalePeerTimeoutMs: Long = STALE_PEER_TIMEOUT_MS
 
+	@Volatile
+	@VisibleForTesting
+	internal var reconnectFallbackDelayMs: Long = 2_500L
+
 	@VisibleForTesting
 	internal fun activeLocalKeyPairCount(): Int = synchronized(sasStateLock) { localKeyPairs.size }
 
@@ -1026,6 +1073,18 @@ class MeshService : Service()
 	internal fun trackedPeerCount(): Int = peerLastSeen.size
 
 	@VisibleForTesting
+	internal fun discoveredEndpointCount(): Int = synchronized(authStateLock) { discoveredEndpoints.size }
+
+	@VisibleForTesting
+	internal fun initiatingEndpointCount(): Int = synchronized(authStateLock) { initiatingEndpoints.size }
+
+	@VisibleForTesting
+	internal fun pendingConnectionCount(): Int = synchronized(authStateLock) { pendingConnections.size }
+
+	@VisibleForTesting
+	internal fun authenticatedEndpointCount(): Int = synchronized(authStateLock) { authenticatedEndpoints.size }
+
+	@VisibleForTesting
 	internal fun restartPresenceBeaconLoopForTest() = startPresenceBeaconLoop()
 
 	@VisibleForTesting
@@ -1043,16 +1102,39 @@ class MeshService : Service()
 		verifiedNodesObserverJob = null
 		foregroundCountObserverJob?.cancel()
 		foregroundCountObserverJob = null
-		authTimeoutJobs.values.forEach { it.cancel() }
-		authTimeoutJobs.clear()
-		pendingMutualVerifications.values.forEach { it.cancel() }
-		pendingMutualVerifications.clear()
+		synchronized(authStateLock) {
+			reconnectFallbackJobs.values.forEach { it.cancel() }
+			reconnectFallbackJobs.clear()
+			authTimeoutJobs.values.forEach { it.cancel() }
+			authTimeoutJobs.clear()
+			discoveredEndpoints.clear()
+			initiatingEndpoints.clear()
+			connectedEndpoints.clear()
+			endpointAuthTokens.clear()
+			authenticatedEndpoints.clear()
+			pendingAuthChallenges.clear()
+			authInProgress.clear()
+			pendingFloodQueue.clear()
+			pendingConnections.clear()
+			peerLastSeen.clear()
+		}
 		synchronized(sasStateLock) {
+			pendingMutualVerifications.values.forEach { it.cancel() }
+			pendingMutualVerifications.clear()
 			kexReplyTimeoutJobs.values.forEach { it.cancel() }
 			kexReplyTimeoutJobs.clear()
 			sasDialogTimeoutJob?.cancel()
 			sasDialogTimeoutJob = null
 			pendingKexInitiations.clear()
+			localKeyPairs.clear()
+			activeSasEndpoints.clear()
+			activeSasKeyPairs.clear()
+			activeSessionKeys.clear()
+			peerEcdhPublicKeys.clear()
+			confirmedSasPeers.clear()
+			pendingPeerIdentities.clear()
+			pendingPeerIdentityKeys.clear()
+			sentIdentities.clear()
 		}
 		isAdvertising.set(false)
 		isDiscovering.set(false)
@@ -1519,6 +1601,14 @@ class MeshService : Service()
 		}
 		requestMutualVerification(targetUuid)
 		timeoutJob.start()
+		val discoveredEpId = synchronized(authStateLock) {
+			if (targetUuid in connectedEndpoints.values) null
+			else discoveredEndpoints.entries.firstOrNull { it.value == targetUuid }?.key
+		}
+		if (discoveredEpId != null)
+		{
+			tryRequestConnection(discoveredEpId, targetUuid)
+		}
 	}
 
 	fun requestMutualVerification(targetUuid: String)
@@ -1818,6 +1908,17 @@ class MeshService : Service()
 						PeerRepository.removePeerByUUID(uuid)
 					}
 					isStale
+				}
+				discoveredEndpoints.entries.toList().forEach { (epId, uuid) ->
+					val shouldRetry = synchronized(authStateLock) {
+						!isQuitting &&
+							uuid !in connectedEndpoints.values &&
+							uuid !in initiatingEndpoints.values
+					}
+					if (shouldRetry)
+					{
+						tryRequestConnection(epId, uuid)
+					}
 				}
 				broadcastPresenceBeaconNow()
 			}

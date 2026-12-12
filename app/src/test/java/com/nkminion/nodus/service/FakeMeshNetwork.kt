@@ -217,6 +217,9 @@ internal class FakeMeshTransport(
 	val endpointPayloadCallbacks = ConcurrentHashMap<String, PayloadCallback>()
 	val rejectedEndpoints = CopyOnWriteArrayList<String>()
 
+	@Volatile
+	var nextRequestConnectionFailure: Exception? = null
+
 	override fun sendPayload(endpointId: String, payload: Payload): Task<Void> {
 		val bytes = payload.asBytes() ?: return Tasks.forResult(null)
 		network.routePacket(ownerUuid, endpointId, bytes)
@@ -244,6 +247,10 @@ internal class FakeMeshTransport(
 		endpointId: String,
 		connectionLifecycleCallback: ConnectionLifecycleCallback
 	): Task<Void> {
+		nextRequestConnectionFailure?.let { ex ->
+			nextRequestConnectionFailure = null
+			return Tasks.forException(ex)
+		}
 		endpointLifecycleCallbacks[endpointId] = connectionLifecycleCallback
 		network.onConnectionRequested(ownerUuid, endpointId, name)
 		return Tasks.forResult(null)
@@ -355,6 +362,25 @@ internal class FakeMeshNetwork {
 			)
 		)
 		awaitUntil { a.service.isNodeVerified(b.uuid) && b.service.isNodeVerified(a.uuid) }
+	}
+
+	@Suppress("DEPRECATION")
+	fun simulateSingleDiscovery(discoverer: MeshNode, target: MeshNode) {
+		val epDiscoverer = "ep-${discoverer.label}-to-${target.label}"
+		val epTarget = "ep-${target.label}-to-${discoverer.label}"
+		val keyDiscoverer = "${discoverer.uuid}:$epDiscoverer"
+		val keyTarget = "${target.uuid}:$epTarget"
+		links[keyDiscoverer] = PeerLink(target, epTarget)
+		links[keyTarget] = PeerLink(discoverer, epDiscoverer)
+
+		val handshake = PendingHandshake(discoverer, epDiscoverer, target, epTarget)
+		handshakes[keyDiscoverer] = handshake
+		handshakes[keyTarget] = handshake
+
+		discoverer.transport.discoveryCallback?.onEndpointFound(
+			epDiscoverer,
+			DiscoveredEndpointInfo("com.nkminion.nodus.MeshService", target.uuid)
+		)
 	}
 
 	@Suppress("DEPRECATION")
