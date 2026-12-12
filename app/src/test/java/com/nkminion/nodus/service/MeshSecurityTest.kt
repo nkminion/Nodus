@@ -385,8 +385,12 @@ class MeshSecurityTest {
 
 		// After >1000ms burst window resets, msg #13 (skipping dropped 10..12 via ratchet skip) succeeds
 		Thread.sleep(1050)
+		network.traces.clear()
 		cbOnB.onPayloadReceived(epBA, Payload.fromBytes(chatEnvelopes[13]))
-		awaitUntil { b.messageDao.allMessages().any { it.content == "burst-13" } }
+		awaitUntil {
+			b.messageDao.allMessages().any { it.content == "burst-13" } &&
+				network.traces.any { it.fromUuid == b.uuid && it.toUuid == c.uuid && it.innerType == PayloadType.ChatAck }
+		}
 
 		// 4. Inbound control burst cap (10 / 1000ms) using ChatAck packets
 		network.traces.clear()

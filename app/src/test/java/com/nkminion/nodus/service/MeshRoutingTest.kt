@@ -2,7 +2,10 @@ package com.nkminion.nodus.service
 
 import android.content.Intent
 import android.os.Looper
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.Status
 import com.google.android.gms.nearby.connection.ConnectionInfo
+import com.google.android.gms.nearby.connection.ConnectionsStatusCodes
 import com.google.android.gms.nearby.connection.Payload
 import com.nkminion.nodus.crypto.CryptoManager
 import com.nkminion.nodus.data.PayloadType
@@ -1440,5 +1443,114 @@ class MeshRoutingTest {
 		network.connectAndAwait(a, b, expectAuthenticated = true)
 		assertTrue(a.service.isEndpointAuthenticated("ep-Alice-to-Bob"))
 		assertTrue(b.service.isEndpointAuthenticated("ep-Bob-to-Alice"))
+	}
+
+	@Test
+	fun disconnectWithoutOnEndpointLost_evictsDiscoveredEndpointAndStopsRetries() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000551")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000552")
+		network.markVerifiedPair(a, b)
+		network.connectAndAwait(a, b, expectAuthenticated = true)
+
+		assertEquals(1, a.service.discoveredEndpointCount())
+		assertTrue(PeerRepository.peers.value.any { it.uuid == b.uuid })
+
+		a.service.beaconIntervalMs = 60L
+		a.service.restartPresenceBeaconLoopForTest()
+
+		// Simulate disconnect on Nearby without invoking onEndpointLost on either peer
+		b.transport.disconnectFromEndpoint("ep-Bob-to-Alice")
+		awaitUntil {
+			a.service.connectedEndpointFor(b.uuid) == null &&
+				b.service.connectedEndpointFor(a.uuid) == null &&
+				!network.hasInFlightDeliveries()
+		}
+
+		assertEquals(0, a.service.discoveredEndpointCount())
+		assertTrue(PeerRepository.peers.value.none { it.uuid == b.uuid })
+
+		// Subsequent beacon ticks must not attempt requestConnection for the dead endpoint
+		a.transport.requestedEndpoints.clear()
+		Thread.sleep(180)
+		shadowOf(Looper.getMainLooper()).idle()
+		assertTrue(a.transport.requestedEndpoints.isEmpty())
+	}
+
+	@Test
+	fun endpointUnknownFailure_evictsImmediatelyWithZeroRetries() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000561")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000562")
+		network.markVerifiedPair(a, b)
+
+		b.service.reconnectFallbackDelayMs = 60_000L
+		a.service.beaconIntervalMs = 60L
+		a.service.restartPresenceBeaconLoopForTest()
+
+		a.transport.nextRequestConnectionFailure =
+			ApiException(Status(ConnectionsStatusCodes.STATUS_ENDPOINT_UNKNOWN))
+		network.simulateSingleDiscovery(discoverer = a, target = b)
+
+		awaitUntil(timeoutMs = 2000L) {
+			shadowOf(Looper.getMainLooper()).idle()
+			a.service.discoveredEndpointCount() == 0 &&
+				a.service.pendingConnectionCount() == 0 &&
+				PeerRepository.peers.value.none { it.uuid == b.uuid }
+		}
+
+		// Wait across multiple beacon ticks to confirm zero retries and no delayed re-upsert
+		Thread.sleep(180)
+		shadowOf(Looper.getMainLooper()).idle()
+		assertEquals(listOf("ep-Alice-to-Bob"), a.transport.requestedEndpoints.toList())
+		assertEquals(0, a.service.discoveredEndpointCount())
+		assertTrue(PeerRepository.peers.value.none { it.uuid == b.uuid })
+	}
+
+	@Test
+	fun twoConsecutiveConnectionFailures_evictsDeadEndpointAndStopsRetries() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000571")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000572")
+		network.markVerifiedPair(a, b)
+
+		b.service.reconnectFallbackDelayMs = 60_000L
+		a.service.mutualVerifyFallbackMs = 50L
+
+		// 1st RADIO_ERROR (count = 1) must retain discovered endpoint for retry
+		a.transport.nextRequestConnectionFailure =
+			ApiException(Status(ConnectionsStatusCodes.STATUS_RADIO_ERROR))
+		network.simulateSingleDiscovery(discoverer = a, target = b)
+		awaitUntil(timeoutMs = 2000L) {
+			shadowOf(Looper.getMainLooper()).idle()
+			a.transport.requestedEndpoints.size == 1 && a.service.pendingConnectionCount() == 0
+		}
+		assertEquals(1, a.service.discoveredEndpointCount())
+
+		// STATUS_ALREADY_CONNECTED_TO_ENDPOINT must not increment failure count or evict
+		a.transport.nextRequestConnectionFailure =
+			ApiException(Status(ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT))
+		a.service.verifyPeer(b.uuid)
+		awaitUntil(timeoutMs = 2000L) {
+			shadowOf(Looper.getMainLooper()).idle()
+			a.transport.requestedEndpoints.size == 2 && a.service.pendingConnectionCount() == 0
+		}
+		assertEquals(1, a.service.discoveredEndpointCount())
+
+		// 2nd RADIO_ERROR on beacon tick (count = 2 == MAX_RECONNECT_FAILURES) must evict and stop retries
+		a.transport.nextRequestConnectionFailure =
+			ApiException(Status(ConnectionsStatusCodes.STATUS_RADIO_ERROR))
+		a.service.beaconIntervalMs = 60L
+		a.service.restartPresenceBeaconLoopForTest()
+
+		awaitUntil(timeoutMs = 2000L) {
+			shadowOf(Looper.getMainLooper()).idle()
+			a.transport.requestedEndpoints.size == 3 &&
+				a.service.discoveredEndpointCount() == 0 &&
+				PeerRepository.peers.value.none { it.uuid == b.uuid }
+		}
+
+		Thread.sleep(180)
+		shadowOf(Looper.getMainLooper()).idle()
+		assertEquals(3, a.transport.requestedEndpoints.size)
+		assertEquals(0, a.service.discoveredEndpointCount())
+		assertTrue(PeerRepository.peers.value.none { it.uuid == b.uuid })
 	}
 }

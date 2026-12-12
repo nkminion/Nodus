@@ -29,6 +29,7 @@ import java.security.KeyPair
 import java.security.Signature
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -216,9 +217,11 @@ internal class FakeMeshTransport(
 	val endpointLifecycleCallbacks = ConcurrentHashMap<String, ConnectionLifecycleCallback>()
 	val endpointPayloadCallbacks = ConcurrentHashMap<String, PayloadCallback>()
 	val rejectedEndpoints = CopyOnWriteArrayList<String>()
+	val requestedEndpoints = CopyOnWriteArrayList<String>()
 
 	@Volatile
 	var nextRequestConnectionFailure: Exception? = null
+	val queuedRequestConnectionFailures = ConcurrentLinkedQueue<Exception>()
 
 	override fun sendPayload(endpointId: String, payload: Payload): Task<Void> {
 		val bytes = payload.asBytes() ?: return Tasks.forResult(null)
@@ -247,9 +250,11 @@ internal class FakeMeshTransport(
 		endpointId: String,
 		connectionLifecycleCallback: ConnectionLifecycleCallback
 	): Task<Void> {
-		nextRequestConnectionFailure?.let { ex ->
-			nextRequestConnectionFailure = null
-			return Tasks.forException(ex)
+		requestedEndpoints.add(endpointId)
+		val failure = nextRequestConnectionFailure?.also { nextRequestConnectionFailure = null }
+			?: queuedRequestConnectionFailures.poll()
+		if (failure != null) {
+			return Tasks.forException(failure)
 		}
 		endpointLifecycleCallbacks[endpointId] = connectionLifecycleCallback
 		network.onConnectionRequested(ownerUuid, endpointId, name)

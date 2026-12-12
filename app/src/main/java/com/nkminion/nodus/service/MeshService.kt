@@ -108,6 +108,7 @@ class MeshService : Service()
 		private const val MAX_DISPLAY_NAME_LEN = 64
 		private const val MAX_DISPLAY_NAME_BYTES = 256
 		private const val MAX_TRACKED_PEERS = 50
+		private const val MAX_RECONNECT_FAILURES = 2
 		private val CONTROL_CHARS = Regex("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]")
 		private val CANONICAL_UUID_REGEX = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -164,6 +165,7 @@ class MeshService : Service()
 	private val authTimeoutJobs = ConcurrentHashMap<String, Job>()
 	private val pendingFloodQueue = ConcurrentHashMap<String, MutableList<ByteArray>>()
 	private val pendingConnections = ConcurrentHashMap.newKeySet<String>()
+	private val connectionFailureCounts = ConcurrentHashMap<String, Int>()
 	private val reconnectFallbackJobs = ConcurrentHashMap<String, Job>()
 	private val peerLastSeen = ConcurrentHashMap<String, Long>()
 	private val localKeyPairs = ConcurrentHashMap<String, KeyPair>()
@@ -256,6 +258,50 @@ class MeshService : Service()
 			}
 		}
 	}
+	private fun removePeerIfUnreferencedLocked(uuid: String)
+	{
+		val hasOtherRef = connectedEndpoints.containsValue(uuid) ||
+			initiatingEndpoints.containsValue(uuid) ||
+			discoveredEndpoints.containsValue(uuid)
+		val lastBeacon = peerLastSeen[uuid]
+		val hasFreshBeacon = lastBeacon != null && (System.currentTimeMillis() - lastBeacon) <= stalePeerTimeoutMs
+		if (!hasOtherRef && !hasFreshBeacon)
+		{
+			peerLastSeen.remove(uuid)
+			PeerRepository.removePeerByUUID(uuid)
+		}
+	}
+
+	private fun evictDeadDiscoveredEndpointLocked(endpointId: String)
+	{
+		reconnectFallbackJobs.remove(endpointId)?.cancel()
+		connectionFailureCounts.remove(endpointId)
+		discoveredEndpoints.remove(endpointId)?.let(::removePeerIfUnreferencedLocked)
+	}
+
+	private fun handleConnectionAttemptFailure(endpointId: String, statusCode: Int?)
+	{
+		synchronized(authStateLock) {
+			pendingConnections.remove(endpointId)
+			if (statusCode == ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT) return
+			if (!discoveredEndpoints.containsKey(endpointId)) return
+			if (statusCode == ConnectionsStatusCodes.STATUS_ENDPOINT_UNKNOWN)
+			{
+				evictDeadDiscoveredEndpointLocked(endpointId)
+				return
+			}
+			val failures = (connectionFailureCounts[endpointId] ?: 0) + 1
+			if (failures >= MAX_RECONNECT_FAILURES)
+			{
+				evictDeadDiscoveredEndpointLocked(endpointId)
+			}
+			else
+			{
+				connectionFailureCounts[endpointId] = failures
+			}
+		}
+	}
+
 	private fun tryRequestConnection(endpointId: String, peerUuid: String)
 	{
 		if (isQuitting || !::meshTransport.isInitialized) return
@@ -272,7 +318,8 @@ class MeshService : Service()
 			endpointId,
 			connectionLifecycleCallback
 		).addOnFailureListener { e ->
-			pendingConnections.remove(endpointId)
+			val statusCode = (e as? ApiException)?.statusCode
+			handleConnectionAttemptFailure(endpointId, statusCode)
 			Log.e("MeshService", "requestConnection failed for $endpointId: ${e.message}")
 		}
 	}
@@ -283,7 +330,11 @@ class MeshService : Service()
 		{
 			val peerUUID = info.endpointName
 			if (isQuitting || peerUUID == myUUID || !isCanonicalUuid(peerUUID)) return
-			discoveredEndpoints[endpointId] = peerUUID
+			synchronized(authStateLock) {
+				if (isQuitting) return
+				connectionFailureCounts.remove(endpointId)
+				discoveredEndpoints[endpointId] = peerUUID
+			}
 
 			serviceScope.launch {
 				val savedNode = nodeDao.getNodeById(peerUUID)
@@ -333,21 +384,9 @@ class MeshService : Service()
 		override fun onEndpointLost(endpointId: String)
 		{
 			Log.d("MeshService", "Endpoint lost: $endpointId")
-			reconnectFallbackJobs.remove(endpointId)?.cancel()
-			pendingConnections.remove(endpointId)
-			discoveredEndpoints.remove(endpointId)?.let { uuid ->
-				synchronized(authStateLock) {
-					val hasOtherRef = connectedEndpoints.containsValue(uuid) ||
-						initiatingEndpoints.containsValue(uuid) ||
-						discoveredEndpoints.containsValue(uuid)
-					val lastBeacon = peerLastSeen[uuid]
-					val hasFreshBeacon = lastBeacon != null && (System.currentTimeMillis() - lastBeacon) <= stalePeerTimeoutMs
-					if (!hasOtherRef && !hasFreshBeacon)
-					{
-						peerLastSeen.remove(uuid)
-						PeerRepository.removePeerByUUID(uuid)
-					}
-				}
+			synchronized(authStateLock) {
+				pendingConnections.remove(endpointId)
+				evictDeadDiscoveredEndpointLocked(endpointId)
 			}
 		}
 	}
@@ -374,19 +413,17 @@ class MeshService : Service()
 
 		override fun onConnectionResult(endpointId: String, result: ConnectionResolution)
 		{
-			pendingConnections.remove(endpointId)
 			reconnectFallbackJobs.remove(endpointId)?.cancel()
 			val remoteUuid = initiatingEndpoints.remove(endpointId) ?: discoveredEndpoints[endpointId]
 			if (result.status.isSuccess && remoteUuid != null)
 			{
-				connectedEndpoints[endpointId] = remoteUuid
-				if (remoteUuid in verifiedNodes)
-				{
-					synchronized(authStateLock) {
-						if (connectedEndpoints[endpointId] == remoteUuid)
-						{
-							authInProgress.add(endpointId)
-						}
+				synchronized(authStateLock) {
+					pendingConnections.remove(endpointId)
+					connectionFailureCounts.remove(endpointId)
+					connectedEndpoints[endpointId] = remoteUuid
+					if (remoteUuid in verifiedNodes)
+					{
+						authInProgress.add(endpointId)
 					}
 				}
 				serviceScope.launch {
@@ -423,6 +460,10 @@ class MeshService : Service()
 			{
 				connectedEndpoints.remove(endpointId)
 				endpointAuthTokens.remove(endpointId)
+				handleConnectionAttemptFailure(
+					endpointId = endpointId,
+					statusCode = if (result.status.isSuccess) null else result.status.statusCode
+				)
 				Log.e("MeshService", "Connection failed with status: ${result.status.statusCode}")
 			}
 		}
@@ -430,37 +471,30 @@ class MeshService : Service()
 		override fun onDisconnected(endpointId: String)
 		{
 			Log.d("MeshService", "Disconnected from: $endpointId")
-			reconnectFallbackJobs.remove(endpointId)?.cancel()
-			pendingConnections.remove(endpointId)
-			initiatingEndpoints.remove(endpointId)
 			endpointAuthTokens.remove(endpointId)
 			lastInboundBeaconTime.remove(endpointId)
 			inboundChatTimestamps.remove(endpointId)
 			inboundControlTimestamps.remove(endpointId)
 			var disconnectedUuid: String? = null
 			synchronized(authStateLock) {
+				reconnectFallbackJobs.remove(endpointId)?.cancel()
+				pendingConnections.remove(endpointId)
+				initiatingEndpoints.remove(endpointId)
+				connectionFailureCounts.remove(endpointId)
 				val wasAuthenticated = authenticatedEndpoints.remove(endpointId)
 				pendingAuthChallenges.remove(endpointId)
 				authTimeoutJobs.remove(endpointId)?.cancel()
 				authInProgress.remove(endpointId)
 				pendingFloodQueue.remove(endpointId)
-				val uuid = connectedEndpoints.remove(endpointId) ?: discoveredEndpoints[endpointId]
+				val discoveredUuid = discoveredEndpoints.remove(endpointId)
+				val uuid = connectedEndpoints.remove(endpointId) ?: discoveredUuid
 				disconnectedUuid = uuid
 				uuid?.let { u ->
 					if (wasAuthenticated)
 					{
 						peerLastSeen.remove(u)
 					}
-					val hasOtherRef = connectedEndpoints.containsValue(u) ||
-						initiatingEndpoints.containsValue(uuid) ||
-						discoveredEndpoints.containsValue(u)
-					val lastBeacon = peerLastSeen[u]
-					val hasFreshBeacon = lastBeacon != null && (System.currentTimeMillis() - lastBeacon) <= stalePeerTimeoutMs
-					if (!hasOtherRef && !hasFreshBeacon)
-					{
-						peerLastSeen.remove(u)
-						PeerRepository.removePeerByUUID(u)
-					}
+					removePeerIfUnreferencedLocked(u)
 				}
 			}
 			synchronized(sasStateLock) {
@@ -1116,6 +1150,7 @@ class MeshService : Service()
 			authInProgress.clear()
 			pendingFloodQueue.clear()
 			pendingConnections.clear()
+			connectionFailureCounts.clear()
 			peerLastSeen.clear()
 		}
 		synchronized(sasStateLock) {
