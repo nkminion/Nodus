@@ -86,6 +86,7 @@ class MeshService : Service()
 		private const val BEACON_INTERVAL_MS = 15000L
 		private const val STALE_PEER_TIMEOUT_MS = 40000L
 		private const val MAX_DISPLAY_NAME_LEN = 64
+		private const val MAX_DISPLAY_NAME_BYTES = 256
 		private const val MAX_TRACKED_PEERS = 50
 		private val CONTROL_CHARS = Regex("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]")
 		private val CANONICAL_UUID_REGEX = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -219,18 +220,7 @@ class MeshService : Service()
 				val savedNode = nodeDao.getNodeById(peerUUID)
 				synchronized(authStateLock) {
 					if (!discoveredEndpoints.containsKey(endpointId) && !connectedEndpoints.containsKey(endpointId)) return@synchronized
-					val isAuthenticatedDirect = connectedEndpoints.any { (ep, u) -> u == peerUUID && ep in authenticatedEndpoints }
-					val existingPeer = PeerRepository.peers.value.firstOrNull { it.uuid == peerUUID }
-					if (!isAuthenticatedDirect && existingPeer != null && existingPeer.isVerified && existingPeer.hops > 1) return@synchronized
-					val existingName = savedNode?.displayName ?: existingPeer?.displayName
-					PeerRepository.addOrUpdatePeer(
-						Peer(
-							displayName = existingName ?: "Node-${peerUUID.take(5)}",
-							uuid = peerUUID,
-							isVerified = isAuthenticatedDirect,
-							hops = 1
-						)
-					)
+					upsertDirectPeerLocked(peerUUID, savedNode)
 				}
 
 				if (savedNode != null)
@@ -321,6 +311,10 @@ class MeshService : Service()
 						}
 						return@launch
 					}
+					synchronized(authStateLock) {
+						if (connectedEndpoints[endpointId] != remoteUuid) return@synchronized
+						upsertDirectPeerLocked(remoteUuid, savedNode)
+					}
 					if (isVerified)
 					{
 						verifiedNodes.add(remoteUuid)
@@ -332,23 +326,6 @@ class MeshService : Service()
 							authInProgress.remove(endpointId)
 							pendingFloodQueue.remove(endpointId)
 						}
-					}
-					synchronized(authStateLock) {
-						if (connectedEndpoints[endpointId] != remoteUuid) return@synchronized
-						val isAuthenticatedDirect =
-							connectedEndpoints.any { (ep, u) -> u == remoteUuid && ep in authenticatedEndpoints }
-						val existingPeer =
-							PeerRepository.peers.value.firstOrNull { it.uuid == remoteUuid }
-						if (!isAuthenticatedDirect && existingPeer != null && existingPeer.isVerified && existingPeer.hops > 1) return@synchronized
-						val existingName = savedNode?.displayName ?: existingPeer?.displayName
-						PeerRepository.addOrUpdatePeer(
-							Peer(
-								displayName = existingName ?: "Node-${remoteUuid.take(5)}",
-								uuid = remoteUuid,
-								isVerified = isAuthenticatedDirect,
-								hops = 1
-							)
-						)
 					}
 				}
 				Log.d("MeshService", "Connected successfully to: $endpointId")
@@ -602,16 +579,25 @@ class MeshService : Service()
 						} == true
 						if (!isTrusted) return@launch
 						verifiedNodes.add(peerUUID)
+						val nameField = encodeBoundedDisplayName(currentSessionDisplayName)
 						val sig = secureKeyStore.signData(
-							"NODUS_AUTH_V1:$myUUID:$peerUUID:".toByteArray(Charsets.UTF_8) + linkToken + body
+							"NODUS_AUTH_V1:$myUUID:$peerUUID:".toByteArray(Charsets.UTF_8) + linkToken + body + nameField
 						)
 						if (sig.isEmpty()) return@launch
-						val response = byteArrayOf(PayloadType.VerifyResponse.code) + sig
+						val response = ByteBuffer.allocate(1 + nameField.size + sig.size).apply {
+							put(PayloadType.VerifyResponse.code)
+							put(nameField)
+							put(sig)
+						}.array()
 						meshTransport.sendPayload(endpointId, Payload.fromBytes(response))
 					}
 				}
 				PayloadType.VerifyResponse -> {
 					val peerUUID = connectedEndpoints[endpointId] ?: return
+					val parsed = parseDisplayNameAndSignature(ByteBuffer.wrap(body)) ?: run {
+						Log.w("MeshService", "Malformed VerifyResponse dropped")
+						return
+					}
 					val nonce = pendingAuthChallenges.remove(endpointId) ?: return
 					val linkToken = endpointAuthTokens[endpointId] ?: return
 					serviceScope.launch {
@@ -622,8 +608,9 @@ class MeshService : Service()
 							val pubKeyB64 = node?.publicKey
 							if (!isTrusted || pubKeyB64 == null) return@launch
 							val pubKeyBytes = Base64.decode(pubKeyB64, Base64.NO_WRAP)
-							val signedData = "NODUS_AUTH_V1:$peerUUID:$myUUID:".toByteArray(Charsets.UTF_8) + linkToken + nonce
-							if (CryptoManager.verifySignature(pubKeyBytes, signedData, body))
+							val signedData = "NODUS_AUTH_V1:$peerUUID:$myUUID:".toByteArray(Charsets.UTF_8) +
+								linkToken + nonce + parsed.lengthPrefixedNameBytes
+							if (CryptoManager.verifySignature(pubKeyBytes, signedData, parsed.signatureBytes))
 							{
 								val authenticated = synchronized(authStateLock) {
 									if (connectedEndpoints[endpointId] != peerUUID) return@synchronized false
@@ -646,6 +633,7 @@ class MeshService : Service()
 								if (authenticated)
 								{
 									Log.d("MeshService", "Authenticated verified neighbor $peerUUID ($endpointId)")
+									syncVerifiedPeerDisplayName(peerUUID, parsed.rawName)
 									PeerRepository.setPeerVerified(peerUUID, true)
 								}
 							}
@@ -1383,19 +1371,105 @@ class MeshService : Service()
 		broadcastFlood(buf.array(), bypassRateLimit = true)
 	}
 
+	private class ParsedNameAndSignature(
+		val rawName: String,
+		val lengthPrefixedNameBytes: ByteArray,
+		val signatureBytes: ByteArray
+	)
+
+	/** Upserts a direct 1-hop peer without overwriting verified multi-hop or live-authenticated names. Caller holds [authStateLock]. */
+	private fun upsertDirectPeerLocked(peerUuid: String, savedNode: NodeEntity?)
+	{
+		val isAuthenticatedDirect =
+			connectedEndpoints.any { (ep, u) -> u == peerUuid && ep in authenticatedEndpoints }
+		val existingPeer = PeerRepository.peers.value.firstOrNull { it.uuid == peerUuid }
+		if (!isAuthenticatedDirect && existingPeer != null && existingPeer.isVerified && existingPeer.hops > 1) return
+		val existingName = if (isAuthenticatedDirect)
+		{
+			existingPeer?.displayName ?: savedNode?.displayName
+		}
+		else
+		{
+			savedNode?.displayName ?: existingPeer?.displayName
+		}
+		PeerRepository.addOrUpdatePeer(
+			Peer(
+				displayName = existingName ?: "Node-${peerUuid.take(5)}",
+				uuid = peerUuid,
+				isVerified = isAuthenticatedDirect,
+				hops = 1
+			)
+		)
+	}
+
+	/** Encodes a display name as `[2B big-endian len][UTF-8 bytes]` capped at [MAX_DISPLAY_NAME_BYTES]. */
+	private fun encodeBoundedDisplayName(name: String): ByteArray
+	{
+		val rawBytes = name.toByteArray(Charsets.UTF_8)
+		val safeBytes = if (rawBytes.size <= MAX_DISPLAY_NAME_BYTES)
+		{
+			rawBytes
+		}
+		else
+		{
+			var end = MAX_DISPLAY_NAME_BYTES
+			while (end > 0 && (rawBytes[end].toInt() and 0xC0) == 0x80) end--
+			rawBytes.copyOf(end)
+		}
+		return ByteBuffer.allocate(2 + safeBytes.size).apply {
+			putShort(safeBytes.size.toShort())
+			put(safeBytes)
+		}.array()
+	}
+
+	/** Validates and parses `[2B big-endian nameLen][UTF-8 nameBytes][trailing sig]` without oversized allocation. */
+	private fun parseDisplayNameAndSignature(buf: ByteBuffer): ParsedNameAndSignature?
+	{
+		if (buf.remaining() < 2) return null
+		val nameLen = buf.short.toInt()
+		if (nameLen < 0 || nameLen > MAX_DISPLAY_NAME_BYTES || buf.remaining() <= nameLen) return null
+		val lengthPrefixedName = ByteArray(2 + nameLen)
+		lengthPrefixedName[0] = (nameLen ushr 8).toByte()
+		lengthPrefixedName[1] = nameLen.toByte()
+		buf.get(lengthPrefixedName, 2, nameLen)
+		val rawName = String(lengthPrefixedName, 2, nameLen, Charsets.UTF_8)
+		val sigBytes = ByteArray(buf.remaining()).also { buf.get(it) }
+		return ParsedNameAndSignature(
+			rawName = rawName,
+			lengthPrefixedNameBytes = lengthPrefixedName,
+			signatureBytes = sigBytes
+		)
+	}
+
+	private fun encodeMultiHopKexEphAndName(ephPubBytes: ByteArray, lengthPrefixedNameBytes: ByteArray): ByteArray =
+		ByteBuffer.allocate(2 + ephPubBytes.size + lengthPrefixedNameBytes.size).apply {
+			putShort(ephPubBytes.size.toShort())
+			put(ephPubBytes)
+			put(lengthPrefixedNameBytes)
+		}.array()
+
+	private suspend fun syncVerifiedPeerDisplayName(peerUuid: String, rawName: String)
+	{
+		val safeName = sanitizeDisplayName(rawName) ?: return
+		nodeDao.updateDisplayName(peerUuid, safeName)
+		PeerRepository.updatePeerDisplayName(peerUuid, safeName)
+	}
+
 	private fun sendMultiHopKeyExchangePacket(targetUuid: String, isReply: Boolean, ephPubBytes: ByteArray)
 	{
 		val timestamp = System.currentTimeMillis()
 		val replyByte: Byte = if (isReply) 1 else 0
+		val nameField = encodeBoundedDisplayName(currentSessionDisplayName)
+		val ephAndName = encodeMultiHopKexEphAndName(ephPubBytes, nameField)
 		val header = "NODUS_MHKEX_V1:$myUUID:$targetUuid:$timestamp:".toByteArray(Charsets.UTF_8) +
 			byteArrayOf(replyByte)
-		val signature = secureKeyStore.signData(header + ephPubBytes)
+		val signature = secureKeyStore.signData(header + ephAndName)
 		if (signature.isEmpty()) return
 
 		val senderBytes = myUUID.toByteArray(Charsets.UTF_8)
 		val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
 		val buf = ByteBuffer.allocate(
-			1 + 1 + 8 + 2 + senderBytes.size + 2 + targetBytes.size + 2 + ephPubBytes.size + signature.size
+			1 + 1 + 8 + 2 + senderBytes.size + 2 + targetBytes.size + ephAndName.size + signature.size
 		)
 		buf.put(PayloadType.MultiHopKeyExchange.code)
 		buf.put(replyByte)
@@ -1404,8 +1478,7 @@ class MeshService : Service()
 		buf.put(senderBytes)
 		buf.putShort(targetBytes.size.toShort())
 		buf.put(targetBytes)
-		buf.putShort(ephPubBytes.size.toShort())
-		buf.put(ephPubBytes)
+		buf.put(ephAndName)
 		buf.put(signature)
 
 		broadcastFlood(buf.array(), bypassRateLimit = true)
@@ -1963,28 +2036,34 @@ class MeshService : Service()
 			}
 
 			PayloadType.MultiHopKeyExchange -> {
-				if (innerBody.size < 15) return null
+				if (innerBody.size < 17) return null
 
 				val buf = ByteBuffer.wrap(innerBody)
 				val replyByte = buf.get()
 				if (replyByte != 0.toByte() && replyByte != 1.toByte()) return null
 				val isReply = replyByte == 1.toByte()
 				val timestamp = buf.long
-				val senderLen = buf.short.toInt() and 0xFFFF
-				if (buf.remaining() < senderLen + 2) return null
+				val senderLen = buf.short.toInt()
+				if (senderLen < 0 || buf.remaining() < senderLen + 2) return null
 
 				val senderUuid = ByteArray(senderLen).also { buf.get(it) }.toString(Charsets.UTF_8)
-				val targetLen = buf.short.toInt() and 0xFFFF
-				if (buf.remaining() < targetLen + 2) return null
+				val targetLen = buf.short.toInt()
+				if (targetLen < 0 || buf.remaining() < targetLen + 2) return null
 
 				val targetUuid = ByteArray(targetLen).also { buf.get(it) }.toString(Charsets.UTF_8)
 				if (targetUuid != myUUID || senderUuid == myUUID || !isCanonicalUuid(senderUuid)) return null
 
-				val ephLen = buf.short.toInt() and 0xFFFF
-				if (buf.remaining() < ephLen) return null
+				val ephLen = buf.short.toInt()
+				if (ephLen < 0 || buf.remaining() < ephLen + 2) return null
 
 				val peerEphPub = ByteArray(ephLen).also { buf.get(it) }
-				val signatureBytes = ByteArray(buf.remaining()).also { buf.get(it) }
+				val nameAndSig = parseDisplayNameAndSignature(buf) ?: run {
+					Log.w("MeshService", "Malformed MultiHopKeyExchange dropped")
+					return null
+				}
+				val rawName = nameAndSig.rawName
+				val signatureBytes = nameAndSig.signatureBytes
+				val ephAndName = encodeMultiHopKexEphAndName(peerEphPub, nameAndSig.lengthPrefixedNameBytes)
 
 				serviceScope.launch(floodDispatchDispatcher) {
 					floodDispatchMutex.withLock {
@@ -1994,7 +2073,7 @@ class MeshService : Service()
 						if (!isTrusted || senderNode.publicKey == null) return@withLock
 						val senderPubKeyBytes = Base64.decode(senderNode.publicKey, Base64.NO_WRAP)
 						val signedData = "NODUS_MHKEX_V1:$senderUuid:$myUUID:$timestamp:".toByteArray(Charsets.UTF_8) +
-							byteArrayOf(replyByte) + peerEphPub
+							byteArrayOf(replyByte) + ephAndName
 						val isValid = CryptoManager.verifySignature(
 							publicKeyBytes = senderPubKeyBytes,
 							data = signedData,
@@ -2024,6 +2103,7 @@ class MeshService : Service()
 								if (matchesInitialExchange && (existingState.sendCount == 0 || myUUID > senderUuid))
 								{
 									lastMultiHopTimestamp[senderUuid] = timestamp
+									syncVerifiedPeerDisplayName(senderUuid, rawName)
 									sendMultiHopKeyExchangePacket(senderUuid, isReply = true, ephPubBytes = existingState.dhsPublic)
 									return@withLock
 								}
@@ -2046,6 +2126,7 @@ class MeshService : Service()
 
 							if (existingState == null && !isReply && multiHopLocalKeyPairs.containsKey(senderUuid) && myUUID < senderUuid)
 							{
+								syncVerifiedPeerDisplayName(senderUuid, rawName)
 								multiHopLocalKeyPairs[senderUuid]?.let { existingPair ->
 									sendMultiHopKeyExchangePacket(senderUuid, isReply = false, ephPubBytes = existingPair.public.encoded)
 								}
@@ -2081,6 +2162,7 @@ class MeshService : Service()
 							{
 								lastMultiHopTimestamp[senderUuid] = timestamp
 								multiHopLocalKeyPairs.remove(senderUuid)
+								syncVerifiedPeerDisplayName(senderUuid, rawName)
 								if (!isReply)
 								{
 									sendMultiHopKeyExchangePacket(senderUuid, isReply = true, ephPubBytes = myKeyPair.public.encoded)

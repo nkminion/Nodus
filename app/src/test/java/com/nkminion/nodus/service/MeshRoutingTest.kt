@@ -1,6 +1,8 @@
 package com.nkminion.nodus.service
 
 import android.os.Looper
+import com.google.android.gms.nearby.connection.ConnectionInfo
+import com.google.android.gms.nearby.connection.Payload
 import com.nkminion.nodus.crypto.CryptoManager
 import com.nkminion.nodus.data.PayloadType
 import com.nkminion.nodus.data.PeerRepository
@@ -24,6 +26,7 @@ import org.robolectric.annotation.Config
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -459,5 +462,328 @@ class MeshRoutingTest {
 				it.content == "post-recovery-resp-to-init" && it.status == "DELIVERED"
 			}
 		}
+	}
+
+	private fun buildSignedVerifyResponse(
+		signer: MeshNode,
+		verifier: MeshNode,
+		nonce: ByteArray,
+		rawNameBytes: ByteArray
+	): ByteArray {
+		val authToken = "auth-${minOf(signer.uuid, verifier.uuid)}-${maxOf(signer.uuid, verifier.uuid)}"
+		@Suppress("DEPRECATION")
+		val linkToken = ConnectionInfo(signer.uuid, authToken, false).rawAuthenticationToken
+		val nameField = ByteBuffer.allocate(2 + rawNameBytes.size)
+			.putShort(rawNameBytes.size.toShort())
+			.put(rawNameBytes)
+			.array()
+		val sig = signer.keyStore.signData(
+			"NODUS_AUTH_V1:${signer.uuid}:${verifier.uuid}:".toByteArray(Charsets.UTF_8) +
+				linkToken + nonce + nameField
+		)
+		return ByteBuffer.allocate(1 + nameField.size + sig.size).apply {
+			put(PayloadType.VerifyResponse.code)
+			put(nameField)
+			put(sig)
+		}.array()
+	}
+
+	private fun buildSignedMultiHopKeyExchange(
+		sender: MeshNode,
+		targetUuid: String,
+		isReply: Boolean,
+		timestamp: Long,
+		ephPubBytes: ByteArray,
+		rawNameBytes: ByteArray
+	): ByteArray {
+		val replyByte: Byte = if (isReply) 1 else 0
+		val ephAndName = ByteBuffer.allocate(2 + ephPubBytes.size + 2 + rawNameBytes.size).apply {
+			putShort(ephPubBytes.size.toShort())
+			put(ephPubBytes)
+			putShort(rawNameBytes.size.toShort())
+			put(rawNameBytes)
+		}.array()
+		val header = "NODUS_MHKEX_V1:${sender.uuid}:$targetUuid:$timestamp:".toByteArray(Charsets.UTF_8) +
+			byteArrayOf(replyByte)
+		val sig = sender.keyStore.signData(header + ephAndName)
+		val senderBytes = sender.uuid.toByteArray(Charsets.UTF_8)
+		val targetBytes = targetUuid.toByteArray(Charsets.UTF_8)
+		return ByteBuffer.allocate(
+			1 + 1 + 8 + 2 + senderBytes.size + 2 + targetBytes.size + ephAndName.size + sig.size
+		).apply {
+			put(PayloadType.MultiHopKeyExchange.code)
+			put(replyByte)
+			putLong(timestamp)
+			putShort(senderBytes.size.toShort())
+			put(senderBytes)
+			putShort(targetBytes.size.toShort())
+			put(targetBytes)
+			put(ephAndName)
+			put(sig)
+		}.array()
+	}
+
+	@Test
+	fun verifiedOneHopReconnect_verifyResponseSyncsUpdatedDisplayNameWithoutBeacon() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000061")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000062")
+		network.markVerifiedPair(a, b)
+
+		b.service.currentSessionDisplayName = "Bob Renamed"
+		network.connectAndAwait(a, b, expectAuthenticated = true)
+
+		assertTrue(network.traces.none { it.innerType == PayloadType.PresenceBeacon })
+		assertEquals("Bob Renamed", a.nodeDao.getNodeById(b.uuid)?.displayName)
+		assertEquals(
+			"Bob Renamed",
+			PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.displayName
+		)
+		assertEquals(true, PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.isVerified)
+	}
+
+	@Test
+	fun verifyResponse_tamperedNameAndMalformedBounds_areRejectedAndPreserveStoredName() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000071")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000072")
+		network.markVerifiedPair(a, b)
+		b.service.currentSessionDisplayName = "Bob Fresh"
+
+		// Hold valid VerifyResponse from B -> A, inject malformed packets first, then release valid one
+		network.packetInterceptor = { trace ->
+			if (trace.fromUuid == b.uuid && trace.toUuid == a.uuid && trace.outerType == PayloadType.VerifyResponse) {
+				InterceptAction.Hold
+			} else {
+				InterceptAction.Deliver
+			}
+		}
+
+		network.connectAndAwait(a, b, expectAuthenticated = false)
+		awaitUntil { network.heldPackets.size == 1 }
+		val epAB = a.service.connectedEndpointFor(b.uuid)!!
+		assertFalse(a.service.isEndpointAuthenticated(epAB))
+
+		val callbackOnA = a.transport.endpointPayloadCallbacks[epAB]!!
+		val overLimit = ByteBuffer.allocate(1 + 2 + 257 + 4).apply {
+			put(PayloadType.VerifyResponse.code)
+			putShort(257.toShort())
+			put(ByteArray(257) { 'x'.code.toByte() })
+			putInt(0x12345678)
+		}.array()
+		val negativeLen = ByteBuffer.allocate(1 + 2 + 4).apply {
+			put(PayloadType.VerifyResponse.code)
+			putShort((-1).toShort())
+			putInt(0x12345678)
+		}.array()
+		val truncated = byteArrayOf(PayloadType.VerifyResponse.code, 0x00, 0x10, 0x41, 0x42)
+
+		callbackOnA.onPayloadReceived(epAB, Payload.fromBytes(overLimit))
+		callbackOnA.onPayloadReceived(epAB, Payload.fromBytes(negativeLen))
+		callbackOnA.onPayloadReceived(epAB, Payload.fromBytes(truncated))
+		Thread.sleep(100)
+
+		assertFalse(a.service.isEndpointAuthenticated(epAB))
+		assertEquals("Bob", a.nodeDao.getNodeById(b.uuid)?.displayName)
+
+		// Releasing valid held VerifyResponse now succeeds cleanly
+		network.releaseHeldPacket(0)
+		awaitUntil { a.service.isEndpointAuthenticated(epAB) && b.service.isEndpointAuthenticated(b.service.connectedEndpointFor(a.uuid)!!) }
+		assertEquals("Bob Fresh", a.nodeDao.getNodeById(b.uuid)?.displayName)
+
+		// Now test tampered display name on reconnect -> signature fails and disconnects
+		a.transport.disconnectFromEndpoint(epAB)
+		awaitUntil { a.service.connectedEndpointFor(b.uuid) == null && !network.hasInFlightDeliveries() }
+		a.nodeDao.updateDisplayName(b.uuid, "Bob")
+		b.service.currentSessionDisplayName = "Bob Real"
+
+		network.packetInterceptor = { trace ->
+			if (trace.fromUuid == b.uuid && trace.toUuid == a.uuid && trace.outerType == PayloadType.VerifyResponse) {
+				val tampered = trace.bytes.copyOf()
+				// byte[0]=type, [1..2]=nameLen, [3..10]="Bob Real"
+				tampered[3] = 'M'.code.toByte()
+				InterceptAction.Tamper(tampered)
+			} else {
+				InterceptAction.Deliver
+			}
+		}
+
+		network.connectAndAwait(a, b, expectAuthenticated = false)
+		awaitUntil { a.service.connectedEndpointFor(b.uuid) == null }
+		assertEquals("Bob", a.nodeDao.getNodeById(b.uuid)?.displayName)
+	}
+
+	@Test
+	fun verifyResponse_emptySanitizedNameAndMax256Bytes_preserveOrSyncAsSpecified() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-000000000081")
+		val b = network.createNode("Bob", "00000000-0000-0000-0000-000000000082")
+		network.markVerifiedPair(a, b)
+
+		fun reconnectWithSignedVerifyResponse(rawNameBytes: ByteArray) {
+			val capturedNonce = AtomicReference<ByteArray?>(null)
+			network.packetInterceptor = { trace ->
+				when {
+					trace.fromUuid == a.uuid && trace.toUuid == b.uuid && trace.outerType == PayloadType.VerifyChallenge -> {
+						capturedNonce.set(trace.bytes.copyOfRange(1, trace.bytes.size))
+						InterceptAction.Deliver
+					}
+					trace.fromUuid == b.uuid && trace.toUuid == a.uuid && trace.outerType == PayloadType.VerifyResponse -> {
+						InterceptAction.Tamper(
+							buildSignedVerifyResponse(b, a, capturedNonce.get()!!, rawNameBytes)
+						)
+					}
+					else -> InterceptAction.Deliver
+				}
+			}
+			network.connectAndAwait(a, b, expectAuthenticated = true)
+		}
+
+		// Empty/whitespace after sanitization -> auth succeeds, stored name kept
+		reconnectWithSignedVerifyResponse(" \n\t ".toByteArray(Charsets.UTF_8))
+		assertEquals("Bob", a.nodeDao.getNodeById(b.uuid)?.displayName)
+		assertEquals("Bob", PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.displayName)
+
+		val epAB = a.service.connectedEndpointFor(b.uuid)!!
+		a.transport.disconnectFromEndpoint(epAB)
+		awaitUntil { a.service.connectedEndpointFor(b.uuid) == null && !network.hasInFlightDeliveries() }
+
+		// Exact 256-byte UTF-8 boundary -> accepted by parser, sanitized/truncated to 64 chars
+		reconnectWithSignedVerifyResponse("z".repeat(256).toByteArray(Charsets.UTF_8))
+		assertEquals("z".repeat(64), a.nodeDao.getNodeById(b.uuid)?.displayName)
+		assertEquals("z".repeat(64), PeerRepository.peers.value.firstOrNull { it.uuid == b.uuid }?.displayName)
+	}
+
+	@Test
+	fun twoHopMutualVerification_syncsDisplayNamesImmediatelyForBothUuidOrderings() {
+		runTwoHopNameSyncScenario(initiatorSmallerThanTarget = true)
+		network.shutDown()
+		PeerRepository.clearAll()
+		network = FakeMeshNetwork()
+		runTwoHopNameSyncScenario(initiatorSmallerThanTarget = false)
+	}
+
+	private fun runTwoHopNameSyncScenario(initiatorSmallerThanTarget: Boolean) = runBlocking {
+		val lowUuid = "00000000-0000-0000-0000-000000000091"
+		val bridgeUuid = "00000000-0000-0000-0000-000000000092"
+		val highUuid = "00000000-0000-0000-0000-000000000093"
+
+		val initUuid = if (initiatorSmallerThanTarget) lowUuid else highUuid
+		val targetUuid = if (initiatorSmallerThanTarget) highUuid else lowUuid
+
+		val initiator = network.createNode("Init", initUuid)
+		val bridge = network.createNode("Bridge", bridgeUuid)
+		val target = network.createNode("Target", targetUuid)
+
+		network.markVerifiedPair(initiator, bridge)
+		network.markVerifiedPair(bridge, target)
+		network.connectAndAwait(initiator, bridge, expectAuthenticated = true)
+		network.connectAndAwait(bridge, target, expectAuthenticated = true)
+
+		// Simulate fresh-install names & missing/placeholder peer entries prior to mutual verification
+		initiator.service.currentSessionDisplayName = "Alice Fresh"
+		target.service.currentSessionDisplayName = "Charlie Fresh"
+		PeerRepository.updatePeerDisplayName(initiator.uuid, "Node-${initiator.uuid.take(5)}")
+		PeerRepository.updatePeerDisplayName(target.uuid, "Node-${target.uuid.take(5)}")
+
+		initiator.service.verifyPeer(target.uuid)
+
+		awaitUntil(timeoutMs = 8000L) {
+			initiator.keyStore.getRatchetState(target.uuid) != null &&
+				target.keyStore.getRatchetState(initiator.uuid) != null
+		}
+
+		assertTrue(network.traces.none { it.innerType == PayloadType.PresenceBeacon })
+		assertEquals("Charlie Fresh", initiator.nodeDao.getNodeById(target.uuid)?.displayName)
+		assertEquals("Alice Fresh", target.nodeDao.getNodeById(initiator.uuid)?.displayName)
+		assertEquals(
+			"Charlie Fresh",
+			PeerRepository.peers.value.firstOrNull { it.uuid == target.uuid }?.displayName
+		)
+		assertEquals(
+			"Alice Fresh",
+			PeerRepository.peers.value.firstOrNull { it.uuid == initiator.uuid }?.displayName
+		)
+	}
+
+	@Test
+	fun multiHopKeyExchange_tamperedOrMalformedBounds_areRejectedAndBlankSanitizedNamePreserved() = runBlocking {
+		val a = network.createNode("Alice", "00000000-0000-0000-0000-0000000000a1")
+		val b = network.createNode("Bridge", "00000000-0000-0000-0000-0000000000a2")
+		val c = network.createNode("Charlie", "00000000-0000-0000-0000-0000000000a3")
+
+		network.markVerifiedPair(a, b)
+		network.markVerifiedPair(b, c)
+		network.markVerifiedPair(a, c, trustStatus = "VerifiedMutual")
+		network.connectAndAwait(a, b, expectAuthenticated = true)
+		network.connectAndAwait(b, c, expectAuthenticated = true)
+
+		val ephC = CryptoManager.generateEcKeyPair()
+		val ephPub = ephC.public.encoded
+		val senderBytes = c.uuid.toByteArray(Charsets.UTF_8)
+		val targetBytes = a.uuid.toByteArray(Charsets.UTF_8)
+
+		// 1. Malformed bounds (>256, negative, truncated) must be rejected before allocating
+		val invalidNameSpecs = listOf(
+			257 to (ByteArray(257) { 'y'.code.toByte() } + ByteArray(4)),
+			-1 to ByteArray(4),
+			16 to byteArrayOf(0x41, 0x42)
+		)
+		invalidNameSpecs.forEachIndexed { idx, (declaredLen, trailing) ->
+			val malformed = ByteBuffer.allocate(
+				1 + 1 + 8 + 2 + senderBytes.size + 2 + targetBytes.size + 2 + ephPub.size + 2 + trailing.size
+			).apply {
+				put(PayloadType.MultiHopKeyExchange.code)
+				put(0)
+				putLong(System.currentTimeMillis() + idx)
+				putShort(senderBytes.size.toShort())
+				put(senderBytes)
+				putShort(targetBytes.size.toShort())
+				put(targetBytes)
+				putShort(ephPub.size.toShort())
+				put(ephPub)
+				putShort(declaredLen.toShort())
+				put(trailing)
+			}.array()
+			network.injectRawEnvelope(b, a, buildFloodEnvelope(SecureRandom().nextLong(), 3, malformed))
+		}
+		Thread.sleep(150)
+		awaitUntil { !network.hasInFlightDeliveries() }
+
+		assertNull(a.keyStore.getRatchetState(c.uuid))
+		assertEquals("Charlie", a.nodeDao.getNodeById(c.uuid)?.displayName)
+
+		// 2. Tampered display name in both isReply=false and isReply=true fails ECDSA verification
+		val nameOffset = 1 + 1 + 8 + 2 + senderBytes.size + 2 + targetBytes.size + 2 + ephPub.size + 2
+		for (isReply in listOf(false, true)) {
+			val validSigned = buildSignedMultiHopKeyExchange(
+				sender = c,
+				targetUuid = a.uuid,
+				isReply = isReply,
+				timestamp = System.currentTimeMillis() + 10 + if (isReply) 1 else 0,
+				ephPubBytes = ephPub,
+				rawNameBytes = "Charlie Spoof".toByteArray(Charsets.UTF_8)
+			)
+			val tamperedSigned = validSigned.copyOf().apply {
+				this[nameOffset] = 'X'.code.toByte()
+			}
+			network.injectRawEnvelope(b, a, buildFloodEnvelope(SecureRandom().nextLong(), 3, tamperedSigned))
+		}
+		Thread.sleep(150)
+		awaitUntil { !network.hasInFlightDeliveries() }
+
+		assertNull(a.keyStore.getRatchetState(c.uuid))
+		assertEquals("Charlie", a.nodeDao.getNodeById(c.uuid)?.displayName)
+
+		// 3. Valid signed MultiHopKeyExchange with empty/control-only name preserves stored name while completing KEX
+		val blankSigned = buildSignedMultiHopKeyExchange(
+			sender = c,
+			targetUuid = a.uuid,
+			isReply = false,
+			timestamp = System.currentTimeMillis() + 20,
+			ephPubBytes = ephPub,
+			rawNameBytes = " \u202E\n ".toByteArray(Charsets.UTF_8)
+		)
+		network.injectRawEnvelope(b, a, buildFloodEnvelope(SecureRandom().nextLong(), 3, blankSigned))
+		awaitUntil { a.keyStore.getRatchetState(c.uuid) != null }
+		assertEquals("Charlie", a.nodeDao.getNodeById(c.uuid)?.displayName)
+		assertEquals("Charlie", PeerRepository.peers.value.firstOrNull { it.uuid == c.uuid }?.displayName)
 	}
 }
