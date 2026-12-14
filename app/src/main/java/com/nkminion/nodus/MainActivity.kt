@@ -1,6 +1,7 @@
 package com.nkminion.nodus
 
 import android.app.AlertDialog
+import android.app.ForegroundServiceStartNotAllowedException
 import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -23,6 +24,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.lifecycle.lifecycleScope
+import com.nkminion.nodus.logging.DiagnosticLogger
 import com.nkminion.nodus.navigation.AppNavigation
 import com.nkminion.nodus.service.MeshService
 import com.nkminion.nodus.ui.LoginScreenContent
@@ -34,7 +36,16 @@ class MainActivity : ComponentActivity()
 	private var pendingChatPeerUuid by mutableStateOf<String?>(null)
 	private var isQuittingApp = false
 	private var hasPromptedPermissionsThisLaunch = false
+	private var hasStoppedSinceCreate = false
+	private var hasLoggedClose = false
 	private var permissionRecoveryDialog: AlertDialog? = null
+
+	private fun logAppCloseOnce(reason: String)
+	{
+		if (hasLoggedClose) return
+		hasLoggedClose = true
+		DiagnosticLogger.logEvent("APP_CLOSE", "reason=$reason")
+	}
 
 	private fun finishCleanly()
 	{
@@ -57,6 +68,7 @@ class MainActivity : ComponentActivity()
 
 	private fun exitFromServiceQuit()
 	{
+		hasLoggedClose = true
 		finishCleanly()
 	}
 
@@ -92,7 +104,10 @@ class MainActivity : ComponentActivity()
 			.setMessage(message)
 			.setCancelable(false)
 			.setPositiveButton("Open Settings", null)
-			.setNegativeButton("Exit") { _, _ -> finishCleanly() }
+			.setNegativeButton("Exit") { _, _ ->
+				logAppCloseOnce("PERMISSION_DENIED")
+				finishCleanly()
+			}
 			.create()
 		permissionRecoveryDialog = dialog
 		dialog.show()
@@ -112,6 +127,7 @@ class MainActivity : ComponentActivity()
 			"Nearby permissions are required to run Nodus"
 		}
 		Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+		logAppCloseOnce("PERMISSION_DENIED")
 		finishCleanly()
 	}
 
@@ -135,7 +151,18 @@ class MainActivity : ComponentActivity()
 		if (isQuittingApp || MeshService.isQuitting) return
 		dismissPermissionRecoveryDialog()
 		val serviceIntent = Intent(this, MeshService::class.java)
-		ContextCompat.startForegroundService(this, serviceIntent)
+		try
+		{
+			ContextCompat.startForegroundService(this, serviceIntent)
+		}
+		catch (e: ForegroundServiceStartNotAllowedException)
+		{
+			DiagnosticLogger.logError("APP_SERVICE_START", "ForegroundServiceStartNotAllowedException starting MeshService", e)
+		}
+		catch (e: SecurityException)
+		{
+			DiagnosticLogger.logError("APP_SERVICE_START", "SecurityException starting MeshService", e)
+		}
 	}
 	private val requestPermissionsLauncher = registerForActivityResult(
 		ActivityResultContracts.RequestMultiplePermissions()
@@ -166,9 +193,17 @@ class MainActivity : ComponentActivity()
 	override fun onCreate(savedInstanceState: Bundle?)
 	{
 		super.onCreate(savedInstanceState)
+		DiagnosticLogger.init(applicationContext)
 		isQuittingApp = false
 		hasPromptedPermissionsThisLaunch = false
+		hasStoppedSinceCreate = false
+		hasLoggedClose = false
 		MeshService.resetQuitState()
+		val (versionName, versionCode) = DiagnosticLogger.getAppVersion(this)
+		DiagnosticLogger.logEvent(
+			"APP_OPEN",
+			"version=$versionName ($versionCode), sdk=${Build.VERSION.SDK_INT}, device=${Build.MANUFACTURER} ${Build.MODEL}, hasMeshPermissions=${hasRequiredMeshPermissions()}, recreated=${savedInstanceState != null}"
+		)
 		lifecycleScope.launch {
 			MeshService.quitEvents.collect {
 				exitFromServiceQuit()
@@ -228,9 +263,33 @@ class MainActivity : ComponentActivity()
 		}
 	}
 
+	override fun onStart()
+	{
+		super.onStart()
+		if (hasStoppedSinceCreate && !isChangingConfigurations)
+		{
+			DiagnosticLogger.logEvent("APP_FOREGROUND", "MainActivity returned to foreground")
+		}
+		hasStoppedSinceCreate = false
+	}
+
+	override fun onStop()
+	{
+		if (!isChangingConfigurations)
+		{
+			hasStoppedSinceCreate = true
+			DiagnosticLogger.logEvent("APP_BACKGROUND", "MainActivity entered background")
+		}
+		super.onStop()
+	}
+
 	override fun onDestroy()
 	{
 		dismissPermissionRecoveryDialog()
+		if (isFinishing && !isChangingConfigurations)
+		{
+			logAppCloseOnce("ACTIVITY_FINISH")
+		}
 		super.onDestroy()
 	}
 

@@ -33,6 +33,7 @@ import com.nkminion.nodus.data.PeerRepository
 import com.nkminion.nodus.database.NodusDatabase
 import com.nkminion.nodus.service.MeshService
 import com.nkminion.nodus.ui.NavigationScreenContent
+import com.nkminion.nodus.ui.SettingsScreenContent
 import com.nkminion.nodus.ui.TextScreenContent
 
 @Composable
@@ -80,7 +81,19 @@ fun AppNavigation(
 				onPeerClick = { peer ->
 					navController.navigate("TextScreen/${peer.uuid}"
 					)
+				},
+				onSettingsClick = {
+					navController.navigate("SettingsScreen") {
+						launchSingleTop = true
+					}
 				}
+			)
+		}
+
+		composable("SettingsScreen") {
+			SettingsScreenContent(
+				displayName = displayName,
+				onBackClick = { navController.popBackStack() }
 			)
 		}
 

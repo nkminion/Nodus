@@ -46,6 +46,7 @@ import com.nkminion.nodus.data.PeerRepository
 import com.nkminion.nodus.database.NodusDatabase
 import com.nkminion.nodus.entity.MessageEntity
 import com.nkminion.nodus.entity.NodeEntity
+import com.nkminion.nodus.logging.DiagnosticLogger
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -163,6 +164,7 @@ class MeshService : Service()
 	}
 	private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
 		Log.e("MeshService", "Uncaught coroutine exception: ${throwable.message}", throwable)
+		DiagnosticLogger.logError("MESH_COROUTINE", "Uncaught coroutine exception", throwable)
 	}
 	private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + coroutineExceptionHandler)
 	private val floodDispatchDispatcher = Dispatchers.IO.limitedParallelism(1)
@@ -355,6 +357,11 @@ class MeshService : Service()
 		).addOnFailureListener { e ->
 			val statusCode = (e as? ApiException)?.statusCode
 			handleConnectionAttemptFailure(endpointId, statusCode)
+			DiagnosticLogger.logError(
+				"MESH_CONNECTION",
+				"requestConnection failed (statusCode=${statusCode ?: "unknown"})",
+				e
+			)
 			Log.e("MeshService", "requestConnection failed for $endpointId: ${e.message}")
 		}
 	}
@@ -499,6 +506,10 @@ class MeshService : Service()
 					endpointId = endpointId,
 					statusCode = if (result.status.isSuccess) null else result.status.statusCode
 				)
+				DiagnosticLogger.logError(
+					"MESH_CONNECTION",
+					"onConnectionResult failed (statusCode=${result.status.statusCode}, hasRemoteUuid=${remoteUuid != null})"
+				)
 				Log.e("MeshService", "Connection failed with status: ${result.status.statusCode}")
 			}
 		}
@@ -511,6 +522,7 @@ class MeshService : Service()
 			inboundChatTimestamps.remove(endpointId)
 			inboundControlTimestamps.remove(endpointId)
 			var disconnectedUuid: String? = null
+			var remainingConnected = 0
 			synchronized(authStateLock) {
 				reconnectFallbackJobs.remove(endpointId)?.cancel()
 				pendingConnections.remove(endpointId)
@@ -523,6 +535,7 @@ class MeshService : Service()
 				pendingFloodQueue.remove(endpointId)
 				val discoveredUuid = discoveredEndpoints.remove(endpointId)
 				val uuid = connectedEndpoints.remove(endpointId) ?: discoveredUuid
+				remainingConnected = connectedEndpoints.size
 				disconnectedUuid = uuid
 				uuid?.let { u ->
 					if (wasAuthenticated)
@@ -532,6 +545,10 @@ class MeshService : Service()
 					removePeerIfUnreferencedLocked(u)
 				}
 			}
+			DiagnosticLogger.logEvent(
+				"MESH_DISCONNECT",
+				"Endpoint disconnected (remainingConnected=$remainingConnected)"
+			)
 			synchronized(sasStateLock) {
 				clearLocalKexStateLocked(endpointId)
 				lastKeyExchangeTime.remove(endpointId)
@@ -999,6 +1016,7 @@ class MeshService : Service()
 
 	override fun onCreate() {
 		super.onCreate()
+		DiagnosticLogger.init(applicationContext)
 		instance = this
 
 		// Notification Channel Setup
@@ -1222,6 +1240,10 @@ class MeshService : Service()
 
 	override fun onDestroy() {
 		super.onDestroy()
+		if (!isQuitting)
+		{
+			DiagnosticLogger.logEvent("APP_CLOSE", "reason=SERVICE_DESTROY")
+		}
 		if (::sharedPreferences.isInitialized)
 		{
 			sharedPreferences.unregisterOnSharedPreferenceChangeListener(prefsListener)
@@ -1237,6 +1259,7 @@ class MeshService : Service()
 		{
 			isQuitting = true
 			isForegroundStarted = false
+			DiagnosticLogger.logEvent("APP_CLOSE", "reason=QUIT_ACTION")
 			stopForeground(STOP_FOREGROUND_REMOVE)
 			stopMeshAndCancelJobs()
 			_quitEvents.tryEmit(Unit)
@@ -1259,12 +1282,18 @@ class MeshService : Service()
 		catch (e: ForegroundServiceStartNotAllowedException)
 		{
 			Log.e("MeshService", "Foreground service start not allowed: ${e.message}")
+			DiagnosticLogger.logError(
+				"MESH_SERVICE",
+				"ForegroundServiceStartNotAllowedException on startForeground",
+				e
+			)
 			stopSelf()
 			return START_NOT_STICKY
 		}
 		catch (e: SecurityException)
 		{
 			Log.e("MeshService", "Missing FGS/connected-device permission: ${e.message}")
+			DiagnosticLogger.logError("MESH_SERVICE", "SecurityException on startForeground", e)
 			stopSelf()
 			return START_NOT_STICKY
 		}
@@ -1319,6 +1348,7 @@ class MeshService : Service()
 		catch (e: SecurityException)
 		{
 			Log.w("MeshService", "Missing notification permission: ${e.message}")
+			DiagnosticLogger.logError("MESH_NOTIFICATION", "SecurityException updating foreground notification", e)
 		}
 	}
 
@@ -1353,10 +1383,16 @@ class MeshService : Service()
 				)
 					.addOnSuccessListener { Log.d("MeshService", "Advertising started successfully") }
 					.addOnFailureListener { e ->
-						if ((e as? ApiException)?.statusCode != ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING)
+						val statusCode = (e as? ApiException)?.statusCode
+						if (statusCode != ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING)
 						{
 							isAdvertising.set(false)
 						}
+						DiagnosticLogger.logError(
+							"MESH_ADVERTISING",
+							"startAdvertising failed (statusCode=${statusCode ?: "unknown"})",
+							e
+						)
 						Log.e("MeshService", "Advertising failed: ${e.message}")
 					}
 			}
@@ -1370,10 +1406,16 @@ class MeshService : Service()
 				)
 					.addOnSuccessListener { Log.d("MeshService", "Discovery started successfully") }
 					.addOnFailureListener { e ->
-						if ((e as? ApiException)?.statusCode != ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING)
+						val statusCode = (e as? ApiException)?.statusCode
+						if (statusCode != ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING)
 						{
 							isDiscovering.set(false)
 						}
+						DiagnosticLogger.logError(
+							"MESH_DISCOVERY",
+							"startDiscovery failed (statusCode=${statusCode ?: "unknown"})",
+							e
+						)
 						Log.e("MeshService", "Discovery failed: ${e.message}")
 					}
 			}
@@ -1381,6 +1423,7 @@ class MeshService : Service()
 		catch (e: SecurityException)
 		{
 			Log.e("MeshService", "Missing Nearby permissions in startMesh: ${e.message}")
+			DiagnosticLogger.logError("MESH_SERVICE", "SecurityException in startMesh", e)
 			isAdvertising.set(false)
 			isDiscovering.set(false)
 			stopSelf()
@@ -2823,6 +2866,7 @@ class MeshService : Service()
 		catch (e: SecurityException)
 		{
 			Log.w("MeshService", "Missing notification permission: ${e.message}")
+			DiagnosticLogger.logError("MESH_NOTIFICATION", "SecurityException posting mutual verification notification", e)
 		}
 	}
 
@@ -2857,6 +2901,7 @@ class MeshService : Service()
 		catch (e: SecurityException)
 		{
 			Log.w("MeshService", "Missing notification permission: ${e.message}")
+			DiagnosticLogger.logError("MESH_NOTIFICATION", "SecurityException posting incoming message notification", e)
 		}
 	}
 
@@ -2883,6 +2928,7 @@ class MeshService : Service()
 				if (timedOut)
 				{
 					Log.w("MeshService", "Auth challenge timed out for $endpointId, disconnecting")
+					DiagnosticLogger.logError("MESH_AUTH", "Auth challenge timed out; disconnecting endpoint")
 					meshTransport.disconnectFromEndpoint(endpointId)
 				}
 			}

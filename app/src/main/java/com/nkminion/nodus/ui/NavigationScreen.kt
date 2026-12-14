@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -19,6 +20,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardColors
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RippleConfiguration
@@ -45,10 +48,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.nkminion.nodus.R
 import com.nkminion.nodus.data.Peer
 import com.nkminion.nodus.data.PeerRepository
 import com.nkminion.nodus.database.NodusDatabase
@@ -107,7 +112,11 @@ fun PeerListItem(peer: Peer, modifier: Modifier) {
 }
 
 @Composable
-fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
+fun NavigationScreenContent(
+	displayName: String,
+	onPeerClick: (Peer) -> Unit,
+	onSettingsClick: () -> Unit = {}
+)
 {
 	val context = LocalContext.current
 	val db = remember { NodusDatabase.getDBInstance(context) }
@@ -187,6 +196,18 @@ fun NavigationScreenContent(displayName: String,onPeerClick: (Peer) -> Unit)
 						modifier = Modifier
 							.fillMaxWidth()
 					)
+				},
+				navigationIcon = {
+					Spacer(modifier = Modifier.size(48.dp))
+				},
+				actions = {
+					IconButton(onClick = onSettingsClick) {
+						Icon(
+							painter = painterResource(id = R.drawable.settings_48px),
+							contentDescription = "Settings",
+							tint = MaterialTheme.colorScheme.onPrimaryContainer
+						)
+					}
 				}
 			)
 		},
