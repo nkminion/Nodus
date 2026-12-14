@@ -1,5 +1,7 @@
 package com.nkminion.nodus.service
 
+import android.Manifest
+import android.os.Build
 import com.nkminion.nodus.data.PayloadType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -126,5 +128,43 @@ class MeshValidationTest {
 		assertNull(PayloadType.fromByte(0x00))
 		assertNull(PayloadType.fromByte(0x7F))
 		assertNull(PayloadType.fromByte((-1).toByte()))
+	}
+
+	@Test
+	fun requiredNearbyPermissions_gatesAccessLocalNetworkStrictlyToApi37Plus() {
+		val api31 = MeshService.requiredNearbyPermissions(Build.VERSION_CODES.S)
+		assertEquals(
+			listOf(
+				Manifest.permission.BLUETOOTH_ADVERTISE,
+				Manifest.permission.BLUETOOTH_CONNECT,
+				Manifest.permission.BLUETOOTH_SCAN,
+				Manifest.permission.ACCESS_FINE_LOCATION
+			),
+			api31
+		)
+
+		val api36 = MeshService.requiredNearbyPermissions(Build.VERSION_CODES.BAKLAVA)
+		assertEquals(
+			listOf(
+				Manifest.permission.BLUETOOTH_ADVERTISE,
+				Manifest.permission.BLUETOOTH_CONNECT,
+				Manifest.permission.BLUETOOTH_SCAN,
+				Manifest.permission.NEARBY_WIFI_DEVICES
+			),
+			api36
+		)
+		assertFalse(Manifest.permission.ACCESS_LOCAL_NETWORK in api36)
+
+		val api37 = MeshService.requiredNearbyPermissions(37)
+		assertEquals(
+			listOf(
+				Manifest.permission.BLUETOOTH_ADVERTISE,
+				Manifest.permission.BLUETOOTH_CONNECT,
+				Manifest.permission.BLUETOOTH_SCAN,
+				Manifest.permission.NEARBY_WIFI_DEVICES,
+				"android.permission.ACCESS_LOCAL_NETWORK"
+			),
+			api37
+		)
 	}
 }

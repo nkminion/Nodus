@@ -1,9 +1,13 @@
 package com.nkminion.nodus
 
+import android.app.AlertDialog
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -15,6 +19,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.lifecycle.lifecycleScope
@@ -28,10 +33,13 @@ class MainActivity : ComponentActivity()
 {
 	private var pendingChatPeerUuid by mutableStateOf<String?>(null)
 	private var isQuittingApp = false
+	private var hasPromptedPermissionsThisLaunch = false
+	private var permissionRecoveryDialog: AlertDialog? = null
 
-	private fun exitFromServiceQuit()
+	private fun finishCleanly()
 	{
 		isQuittingApp = true
+		dismissPermissionRecoveryDialog()
 		if (isFinishing || isDestroyed) return
 		try
 		{
@@ -47,28 +55,85 @@ class MainActivity : ComponentActivity()
 		}
 	}
 
-	private fun hasRequiredMeshPermissions(): Boolean
+	private fun exitFromServiceQuit()
 	{
-		val required = mutableListOf(
-			android.Manifest.permission.BLUETOOTH_ADVERTISE,
-			android.Manifest.permission.BLUETOOTH_CONNECT,
-			android.Manifest.permission.BLUETOOTH_SCAN
+		finishCleanly()
+	}
+
+	private fun dismissPermissionRecoveryDialog()
+	{
+		permissionRecoveryDialog?.dismiss()
+		permissionRecoveryDialog = null
+	}
+
+	private fun openAppSettings()
+	{
+		val intent = Intent(
+			Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+			Uri.fromParts("package", packageName, null)
 		)
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+		startActivity(intent)
+	}
+
+	private fun showPermissionRecoveryDialog()
+	{
+		if (isFinishing || isDestroyed) return
+		if (permissionRecoveryDialog?.isShowing == true) return
+		val message = if (Build.VERSION.SDK_INT >= 37)
 		{
-			required.add(android.Manifest.permission.NEARBY_WIFI_DEVICES)
+			"Nearby Devices and Local Network permissions are disabled in system settings. Enable them in Settings to run Nodus."
 		}
 		else
 		{
-					required.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+			"Nearby Devices permissions are disabled in system settings. Enable them in Settings to run Nodus."
 		}
-		return required.all {
-			ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+		val dialog = AlertDialog.Builder(this)
+			.setTitle("Permissions Required")
+			.setMessage(message)
+			.setCancelable(false)
+			.setPositiveButton("Open Settings", null)
+			.setNegativeButton("Exit") { _, _ -> finishCleanly() }
+			.create()
+		permissionRecoveryDialog = dialog
+		dialog.show()
+		dialog.getButton(DialogInterface.BUTTON_POSITIVE)?.setOnClickListener {
+			openAppSettings()
 		}
+	}
+
+	private fun showPermissionDeniedToastAndExit()
+	{
+		val message = if (Build.VERSION.SDK_INT >= 37)
+		{
+			"Nearby and Local Network permissions are required to run Nodus"
+		}
+		else
+		{
+			"Nearby permissions are required to run Nodus"
+		}
+		Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+		finishCleanly()
+	}
+
+	private fun hasRequiredMeshPermissions(): Boolean = MeshService.hasRequiredMeshPermissions(this)
+
+	private fun requestedPermissionsForLaunch(): List<String>
+	{
+		val requested = MeshService.requiredNearbyPermissions().toMutableList()
+		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)
+		{
+			requested.add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+		}
+		else
+		{
+			requested.add(android.Manifest.permission.POST_NOTIFICATIONS)
+		}
+		return requested
 	}
 	private fun startMeshService()
 	{
 		if (isQuittingApp || MeshService.isQuitting) return
+		dismissPermissionRecoveryDialog()
 		val serviceIntent = Intent(this, MeshService::class.java)
 		ContextCompat.startForegroundService(this, serviceIntent)
 	}
@@ -82,13 +147,27 @@ class MainActivity : ComponentActivity()
 		}
 		else
 		{
-			Toast.makeText(this, "Please enable permissions in order to use the app", Toast.LENGTH_LONG).show()
+			val missingRequired = MeshService.requiredNearbyPermissions().filter {
+				ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+			}
+			val isPermanentlyDenied = hasPromptedPermissionsThisLaunch &&
+				missingRequired.isNotEmpty() &&
+				missingRequired.all { !ActivityCompat.shouldShowRequestPermissionRationale(this, it) }
+			if (isPermanentlyDenied)
+			{
+				showPermissionRecoveryDialog()
+			}
+			else
+			{
+				showPermissionDeniedToastAndExit()
+			}
 		}
 	}
 	override fun onCreate(savedInstanceState: Bundle?)
 	{
 		super.onCreate(savedInstanceState)
 		isQuittingApp = false
+		hasPromptedPermissionsThisLaunch = false
 		MeshService.resetQuitState()
 		lifecycleScope.launch {
 			MeshService.quitEvents.collect {
@@ -96,43 +175,12 @@ class MainActivity : ComponentActivity()
 			}
 		}
 		pendingChatPeerUuid = intent?.getStringExtra("NAVIGATE_TO_PEER")
-		val missingPermissions = mutableListOf<String>()
-		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)
-		{
-			if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED)
-			{
-				missingPermissions.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
-			}
-			if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED)
-			{
-				missingPermissions.add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
-			}
+		val missingPermissions = requestedPermissionsForLaunch().filter {
+			ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
 		}
-		if (ContextCompat.checkSelfPermission(this,android.Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED)
+		if (missingPermissions.isNotEmpty() && !hasPromptedPermissionsThisLaunch)
 		{
-			missingPermissions.add(android.Manifest.permission.BLUETOOTH_ADVERTISE)
-		}
-		if (ContextCompat.checkSelfPermission(this,android.Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
-		{
-			missingPermissions.add(android.Manifest.permission.BLUETOOTH_CONNECT)
-		}
-		if (ContextCompat.checkSelfPermission(this,android.Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED)
-		{
-			missingPermissions.add(android.Manifest.permission.BLUETOOTH_SCAN)
-		}
-		if ((Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU))
-		{
-			if (ContextCompat.checkSelfPermission(this,android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-			{
-				missingPermissions.add(android.Manifest.permission.POST_NOTIFICATIONS)
-			}
-			if (ContextCompat.checkSelfPermission(this,android.Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED)
-			{
-				missingPermissions.add(android.Manifest.permission.NEARBY_WIFI_DEVICES)
-			}
-		}
-		if (missingPermissions.isNotEmpty())
-		{
+			hasPromptedPermissionsThisLaunch = true
 			requestPermissionsLauncher.launch(missingPermissions.toTypedArray())
 		}
 		if (hasRequiredMeshPermissions())
@@ -174,9 +222,16 @@ class MainActivity : ComponentActivity()
 		}
 		if (hasRequiredMeshPermissions())
 		{
+			dismissPermissionRecoveryDialog()
 			val service = MeshService.instance
 			if (service == null) startMeshService() else service.startMesh()
 		}
+	}
+
+	override fun onDestroy()
+	{
+		dismissPermissionRecoveryDialog()
+		super.onDestroy()
 	}
 
 	override fun onWindowFocusChanged(hasFocus: Boolean)

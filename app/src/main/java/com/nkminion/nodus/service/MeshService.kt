@@ -1,19 +1,24 @@
 package com.nkminion.nodus.service
 
+import android.Manifest
 import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.util.Base64
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.nearby.Nearby
@@ -114,6 +119,33 @@ class MeshService : Service()
 
 		fun isCanonicalUuid(value: String): Boolean = CANONICAL_UUID_REGEX.matches(value)
 
+		fun requiredNearbyPermissions(sdkInt: Int = Build.VERSION.SDK_INT): List<String>
+		{
+			val required = mutableListOf(
+				Manifest.permission.BLUETOOTH_ADVERTISE,
+				Manifest.permission.BLUETOOTH_CONNECT,
+				Manifest.permission.BLUETOOTH_SCAN
+			)
+			if (sdkInt >= Build.VERSION_CODES.TIRAMISU)
+			{
+				required.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+			}
+			else
+			{
+				required.add(Manifest.permission.ACCESS_FINE_LOCATION)
+			}
+			if (sdkInt >= 37)
+			{
+				required.add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+			}
+			return required
+		}
+
+		fun hasRequiredMeshPermissions(context: Context): Boolean =
+			requiredNearbyPermissions().all {
+				ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+			}
+
 		fun sanitizeDisplayName(raw: String): String?
 		{
 			val cleaned = raw.replace(CONTROL_CHARS, "").trim()
@@ -192,6 +224,9 @@ class MeshService : Service()
 
 	@Volatile
 	private var isForegroundStarted: Boolean = false
+
+	@Volatile
+	private var enforceRuntimePermissions: Boolean = true
 
 	private val isAdvertising = AtomicBoolean(false)
 	private val isDiscovering = AtomicBoolean(false)
@@ -1035,9 +1070,11 @@ class MeshService : Service()
 		transport: MeshTransport,
 		nodeDao: NodeDao,
 		messageDao: MessageDao,
-		keyStore: KeyStoreProvider
+		keyStore: KeyStoreProvider,
+		enforcePermissions: Boolean = false
 	)
 	{
+		enforceRuntimePermissions = enforcePermissions
 		myUUID = uuid
 		currentSessionDisplayName = displayName
 		meshTransport = transport
@@ -1289,6 +1326,11 @@ class MeshService : Service()
 	{
 		if (isQuitting) return
 		if (isAdvertising.get() && isDiscovering.get()) return
+		if (enforceRuntimePermissions && !hasRequiredMeshPermissions(this))
+		{
+			Log.w("MeshService", "Missing required Nearby permissions in startMesh")
+			return
+		}
 		Log.d("MeshService", "Starting mesh advertising and discovery...")
 
 		val advertisingOptions = AdvertisingOptions.Builder()
