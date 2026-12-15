@@ -16,8 +16,8 @@ android {
 		applicationId = "com.nkminion.nodus"
 		minSdk = 31
 		targetSdk = 37
-		versionCode = 2
-		versionName = "1.0.1-beta"
+		versionCode = 1
+		versionName = "1.0.0-beta"
 
 		testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 	}

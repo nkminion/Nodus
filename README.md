@@ -16,8 +16,8 @@
 
 ## Screenshots
 
-| Login Screen | Navigation Screen Nearby Tab | Navigation Screen History Tab | Text Screen |
-| :---: | :---: | :---: | :---: |
+|               Login Screen                |              Navigation Screen Nearby Tab               |              Navigation Screen History Tab               |               Text Screen                |
+|:-----------------------------------------:|:-------------------------------------------------------:|:--------------------------------------------------------:|:----------------------------------------:|
 | ![LoginScreen](./screenies/Screenie4.png) | ![NavigationScreenNearbyTab](./screenies/Screenie3.png) | ![NavigationScreenHistoryTab](./screenies/Screenie1.png) | ![TextScreen](./screenies/Screenie2.png) |
 
 ## Tech Stack
@@ -33,7 +33,7 @@
 
 ## Beta Installation (Android)
 
-1. Navigate to the **[Releases](https://github.com/nkminion/Nodus/releases)** page and download the latest `nodus-v1.0.1-beta.apk`.
+1. Navigate to the **[Releases](https://github.com/nkminion/Nodus/releases)** page and download the latest `nodus-v1.0.0-beta.apk`.
 2. Open the downloaded `.apk` file on your Android device and allow **Install unknown apps** if prompted.
 3. Launch **Nodus**, enter a display name, and grant the requested **Bluetooth**, **Nearby Devices / Location**, and **Notification** permissions.
 
@@ -49,7 +49,7 @@
 
 ### Prerequisites
 * Android Studio (2025.3+ / Otter or newer)
-* Android SDK **37.1** (`compileSdk = 37`, `compileSdkMinor = 1`)
+* Android SDK **37.1** (`compileSdk = 37`, `compileSdkMinor = 2`)
 * JDK 17+
 
 ### Steps
@@ -63,7 +63,7 @@ cd Nodus
 
 ## Beta Disclaimer
 
-Nodus is currently in **public beta (`v1.0.1-beta`)**. While it implements standard cryptographic primitives (ECDH, AES-GCM, Double Ratchet), the codebase has not yet undergone a formal third-party security audit. Do not rely on beta builds for high-risk or life-safety communications.
+Nodus is currently in **public beta (`v1.0.0-beta`)**. While it implements standard cryptographic primitives (ECDH, AES-GCM, Double Ratchet), the codebase has not yet undergone a formal third-party security audit. Do not rely on beta builds for high-risk or life-safety communications.
 
 ---
 
