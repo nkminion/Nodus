@@ -49,7 +49,7 @@
 
 ### Prerequisites
 * Android Studio (2025.3+ / Otter or newer)
-* Android SDK **37.1** (`compileSdk = 37`, `compileSdkMinor = 2`)
+* Android SDK **37.2** (`compileSdk = 37`, `compileSdkMinor = 2`)
 * JDK 17+
 
 ### Steps
